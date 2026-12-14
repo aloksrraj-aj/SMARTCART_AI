@@ -21,6 +21,7 @@ from app.api.compare import router as compare_router
 from app.api.cart import router as cart_router
 from app.api.search import router as search_router
 from app.api.order import router as order_router
+from app.api.payment import router as payment_router
 
 Base.metadata.create_all(bind=engine)
 
@@ -54,7 +55,7 @@ app.include_router(compare_router)
 app.include_router(cart_router)
 app.include_router(search_router)
 app.include_router(order_router)
-
+app.include_router(payment_router)
 
 @app.get("/")
 def home():
