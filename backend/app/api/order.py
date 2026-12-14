@@ -27,18 +27,10 @@ def place_order(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
-    store = (
-        db.query(Store)
-        .filter(Store.id == order.store_id)
-        .first()
-    )
+    store = db.query(Store).filter(Store.id == order.store_id).first()
 
     if not store:
-        raise HTTPException(
-            status_code=404,
-            detail="Store not found"
-        )
+        raise HTTPException(status_code=404, detail="Store not found")
 
     new_order = Order(
         user_id=current_user.id,
@@ -53,12 +45,7 @@ def place_order(
     total_amount = 0
 
     for item in order.items:
-
-        product = (
-            db.query(Product)
-            .filter(Product.id == item.product_id)
-            .first()
-        )
+        product = db.query(Product).filter(Product.id == item.product_id).first()
 
         if not product:
             raise HTTPException(
@@ -89,13 +76,9 @@ def place_order(
         )
 
         db.add(order_item)
-
-        total_amount += (
-            product_price.price * item.quantity
-        )
+        total_amount += product_price.price * item.quantity
 
     new_order.total_amount = total_amount
-
     db.commit()
     db.refresh(new_order)
 
@@ -107,19 +90,45 @@ def place_order(
     }
 
 
+def _format_order(order: Order, db: Session):
+    store = db.query(Store).filter(Store.id == order.store_id).first()
+    items = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
+
+    formatted_items = []
+    for item in items:
+        product = db.query(Product).filter(Product.id == item.product_id).first()
+        formatted_items.append({
+            "product_id": item.product_id,
+            "product_name": product.name if product else f"Product #{item.product_id}",
+            "quantity": item.quantity,
+            "price": item.price,
+            "subtotal": item.price * item.quantity
+        })
+
+    created_at = getattr(order, "created_at", None)
+    return {
+        "id": order.id,
+        "store_id": order.store_id,
+        "store_name": store.name if store else "Unknown Store",
+        "total_amount": order.total_amount,
+        "status": getattr(order, "status", "Placed"),
+        "created_at": created_at.isoformat() if created_at else None,
+        "items": formatted_items
+    }
+
+
 @router.get("/my-orders")
 def my_orders(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
-    return (
+    orders = (
         db.query(Order)
-        .filter(
-            Order.user_id == current_user.id
-        )
+        .filter(Order.user_id == current_user.id)
+        .order_by(Order.id.desc())
         .all()
     )
+    return [_format_order(o, db) for o in orders]
 
 
 @router.get("/{order_id}")
@@ -128,7 +137,6 @@ def get_order(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
     order = (
         db.query(Order)
         .filter(
@@ -139,9 +147,6 @@ def get_order(
     )
 
     if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
+        raise HTTPException(status_code=404, detail="Order not found")
 
-    return order
+    return _format_order(order, db)
