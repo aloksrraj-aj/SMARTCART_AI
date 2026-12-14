@@ -4,10 +4,10 @@ import toast from "react-hot-toast";
 import api from "../services/api";
 
 const QUICK_PROMPTS = [
-    "Pakora banana h",
+    "Puja ka saman lena h",
+    "Diwali ki safai karne ka saman",
     "4 logo ke liye paneer banana hai",
-    "₹500 ke andar breakfast items batao",
-    "Dal chawal ke liye saman"
+    "₹500 ke andar breakfast items batao"
 ];
 
 function AiGroceryAssistant({ onCatalogUpdated }) {
@@ -41,7 +41,10 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
             }
         } catch (error) {
             console.error(error);
-            toast.error("AI Assistant abhi response nahi de pa raha");
+            toast.error(
+                error.response?.data?.detail ||
+                "AI Assistant abhi response nahi de pa raha"
+            );
         } finally {
             setLoading(false);
         }
@@ -153,7 +156,7 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
             </div>
 
             <p style={{ margin: "0 0 16px 0", color: "#555", fontSize: "14px" }}>
-                Recipe ya budget likhein — AI automatic ingredients list bana kar sabse sasta store compare karega.
+                Recipe, puja, safai ya budget likhein — AI automatic saman ki list bana kar sabse sasta store compare karega.
             </p>
 
             {/* Input Bar */}
@@ -167,7 +170,7 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
             >
                 <input
                     type="text"
-                    placeholder='e.g. "Pakora banana h", "4 logo ke liye paneer banana hai", ya "₹500 ke andar breakfast"'
+                    placeholder='e.g. "Puja ka saman lena h", "4 logo ke liye paneer", ya "₹500 ke andar breakfast"'
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && handleAskAI()}
@@ -282,61 +285,98 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
                                     marginBottom: "18px"
                                 }}
                             >
-                                {result.items.map((item) => (
-                                    <div
-                                        key={item.id}
-                                        onClick={() => navigate(`/product/${item.id}`)}
-                                        style={{
-                                            background: "#FFFFFF",
-                                            border: "1px solid #E2E8E5",
-                                            borderRadius: "12px",
-                                            padding: "14px",
-                                            cursor: "pointer",
-                                            display: "flex",
-                                            flexDirection: "column",
-                                            justifyContent: "space-between"
-                                        }}
-                                    >
-                                        <div>
-                                            <div style={{ fontWeight: "600", color: "#222", fontSize: "15px" }}>
-                                                {item.name}
-                                            </div>
-                                            <div style={{ fontSize: "12px", color: "#666", marginTop: "2px" }}>
-                                                {item.brand} • {item.unit} × {item.quantity}
-                                            </div>
-                                            <div
-                                                style={{
-                                                    marginTop: "6px",
-                                                    fontWeight: "700",
-                                                    color: "#355C4A",
-                                                    fontSize: "15px"
-                                                }}
-                                            >
-                                                From ₹{item.min_price}
-                                            </div>
-                                        </div>
+                                {result.items.map((item) => {
+                                    const imgSrc =
+                                        item.image && item.image.startsWith("http")
+                                            ? item.image
+                                            : `/images/${item.name}.jpeg`;
 
-                                        <button
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                handleAddSingleItem(item);
-                                            }}
+                                    return (
+                                        <div
+                                            key={item.id}
+                                            onClick={() => navigate(`/product/${item.id}`)}
                                             style={{
-                                                marginTop: "10px",
-                                                padding: "7px 12px",
-                                                borderRadius: "8px",
-                                                border: "1px solid #355C4A",
-                                                background: "#F5F9F7",
-                                                color: "#355C4A",
-                                                fontWeight: "600",
-                                                fontSize: "13px",
-                                                cursor: "pointer"
+                                                background: "#FFFFFF",
+                                                border: "1px solid #E2E8E5",
+                                                borderRadius: "12px",
+                                                padding: "14px",
+                                                cursor: "pointer",
+                                                display: "flex",
+                                                flexDirection: "column",
+                                                justifyContent: "space-between"
                                             }}
                                         >
-                                            + Add to Cart
-                                        </button>
-                                    </div>
-                                ))}
+                                            <div>
+                                                <div
+                                                    style={{
+                                                        height: "90px",
+                                                        display: "flex",
+                                                        justifyContent: "center",
+                                                        alignItems: "center",
+                                                        background: "#F8FAF9",
+                                                        borderRadius: "8px",
+                                                        marginBottom: "10px"
+                                                    }}
+                                                >
+                                                    <img
+                                                        src={imgSrc}
+                                                        alt={item.name}
+                                                        onError={(e) => {
+                                                            e.currentTarget.onerror = null;
+                                                            e.currentTarget.src =
+                                                                "data:image/svg+xml;utf8," +
+                                                                encodeURIComponent(
+                                                                    `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" rx="8" fill="#EBF3EF"/><text x="50%" y="52%" dominant-baseline="middle" text-anchor="middle" font-family="Arial" font-size="10" font-weight="bold" fill="#355C4A">${item.name.slice(0, 14)}</text></svg>`
+                                                                );
+                                                        }}
+                                                        style={{
+                                                            width: "76px",
+                                                            height: "76px",
+                                                            objectFit: "contain"
+                                                        }}
+                                                    />
+                                                </div>
+
+                                                <div style={{ fontWeight: "600", color: "#222", fontSize: "15px" }}>
+                                                    {item.name}
+                                                </div>
+                                                <div style={{ fontSize: "12px", color: "#666", marginTop: "2px" }}>
+                                                    {item.brand} • {item.unit} × {item.quantity}
+                                                </div>
+                                                <div
+                                                    style={{
+                                                        marginTop: "6px",
+                                                        fontWeight: "700",
+                                                        color: "#355C4A",
+                                                        fontSize: "15px"
+                                                    }}
+                                                >
+                                                    From ₹{item.min_price}
+                                                </div>
+                                            </div>
+
+                                            <button
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    handleAddSingleItem(item);
+                                                }}
+                                                style={{
+                                                    marginTop: "10px",
+                                                    padding: "7px 12px",
+                                                    borderRadius: "8px",
+                                                    border: "1px solid #355C4A",
+                                                    background: "#F5F9F7",
+                                                    color: "#355C4A",
+                                                    fontWeight: "600",
+                                                    fontSize: "13px",
+                                                    cursor: "pointer"
+                                                }}
+                                            >
+                                                + Add to Cart
+                                            </button>
+                                        </div>
+                                    );
+                                })}
                             </div>
 
                             {result.store_comparison?.length > 0 && (

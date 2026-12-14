@@ -29,9 +29,39 @@ function Cart() {
         }
     }, []);
 
-    const loadCart = () => {
+    const loadCart = async () => {
         const items = JSON.parse(localStorage.getItem("cart")) || [];
         setCart(items);
+
+        // Sync latest product images/details from backend if any cart item is missing a photo
+        if (items.length > 0 && items.some((it) => !it.image)) {
+            try {
+                const res = await api.get("/products");
+                const latestMap = new Map(
+                    (res.data || []).map((p) => [p.id, p])
+                );
+                let changed = false;
+                const syncedItems = items.map((it) => {
+                    const fresh = latestMap.get(it.id);
+                    if (fresh && fresh.image && fresh.image !== it.image) {
+                        changed = true;
+                        return {
+                            ...it,
+                            image: fresh.image,
+                            brand: fresh.brand || it.brand,
+                            unit: fresh.unit || it.unit,
+                        };
+                    }
+                    return it;
+                });
+                if (changed) {
+                    localStorage.setItem("cart", JSON.stringify(syncedItems));
+                    setCart(syncedItems);
+                }
+            } catch (err) {
+                console.log(err);
+            }
+        }
     };
 
     const checkPincode = async () => {
@@ -101,10 +131,12 @@ function Cart() {
             setComparing(true);
             const productIds = cart.map((item) => item.id);
 
-            // Sync live Google prices for any cart item that still had stale DB prices
+            // Sync live Google prices & photos for cart items
             await api.post("/ai/refresh-products-live", {
                 product_ids: productIds,
             }).catch(() => {});
+
+            await loadCart();
 
             const response = await api.post("/cart/compare", {
                 products: productIds,
@@ -326,12 +358,14 @@ function Cart() {
                             return (
                                 <div
                                     key={product.id}
+                                    onClick={() => navigate(`/product/${product.id}`)}
                                     style={{
                                         background: "#FFFFFF",
                                         borderRadius: "16px",
                                         padding: "18px",
                                         border: "1px solid #E5E7EB",
                                         boxShadow: "0 6px 15px rgba(0,0,0,0.08)",
+                                        cursor: "pointer",
                                     }}
                                 >
                                     <div
@@ -351,9 +385,16 @@ function Cart() {
                                                     e.currentTarget.src = `/images/${product.name}.jpeg`;
                                                 } else {
                                                     e.currentTarget.onerror = null;
-                                                    e.currentTarget.src = `https://placehold.co/100x100/F3F8F5/355C4A?text=${encodeURIComponent(
-                                                        product.name
-                                                    )}`;
+                                                    const safeLabel = (product.name || "Item")
+                                                        .slice(0, 14)
+                                                        .replace(/&/g, "&amp;")
+                                                        .replace(/</g, "&lt;")
+                                                        .replace(/>/g, "&gt;");
+                                                    e.currentTarget.src =
+                                                        "data:image/svg+xml;utf8," +
+                                                        encodeURIComponent(
+                                                            `<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><rect width="90" height="90" rx="10" fill="#EBF3EF"/><text x="50%" y="52%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="bold" fill="#355C4A">${safeLabel}</text></svg>`
+                                                        );
                                                 }
                                             }}
                                             style={{
@@ -385,9 +426,14 @@ function Cart() {
                                                 <strong>Unit:</strong> {product.unit}
                                             </p>
 
-                                            <Button onClick={() => removeFromCart(product.id)}>
-                                                Remove
-                                            </Button>
+                                            <div
+                                                onClick={(e) => e.stopPropagation()}
+                                                style={{ display: "inline-block" }}
+                                            >
+                                                <Button onClick={() => removeFromCart(product.id)}>
+                                                    Remove
+                                                </Button>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>

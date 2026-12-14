@@ -1,10 +1,7 @@
 import json
-import os
-import re
-import urllib.request
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -14,12 +11,12 @@ from app.models.product import Product
 from app.models.product_price import ProductPrice
 from app.models.store import Store
 from app.utils.google_product_sync import (
+    call_gemini_json,
+    cleanup_junk_products_with_gemini,
     discover_products_from_google,
     ensure_product_columns,
-    is_valid_product_name,
-    parse_json_block,
+    save_gemini_product_to_db,
     sync_single_product_live,
-    upsert_google_discovered_item,
 )
 
 router = APIRouter(
@@ -40,228 +37,34 @@ class DiscoverRequest(BaseModel):
 class RefreshProductsRequest(BaseModel):
     product_ids: Optional[List[int]] = None
     batch_limit: Optional[int] = 6
+    force: Optional[bool] = False
 
 
-NON_FOOD_WORDS = {
-    "soap", "lifebuoy", "dove", "lux", "dettol", "cleaner", "lizol", "harpic",
-    "detergent", "surf", "ariel", "tide", "shampoo", "conditioner", "toothpaste",
-    "colgate", "brush", "handwash", "sanitizer", "phenyl", "floor", "dishwash", "vim", "colin"
-}
-
-HOUSEHOLD_INTENT_WORDS = {
-    "safai", "clean", "cleaning", "diwali", "home", "floor", "toilet", "bathroom",
-    "bartan", "dishwash", "kapde", "laundry", "detergent", "wash", "hygiene", "household"
-}
-
-HINDI_STOPWORDS = {
-    "banana", "banani", "banane", "bana", "banao", "chahiye", "hai", "hain",
-    "ka", "ke", "ki", "ko", "liye", "wala", "wali", "wale", "batao", "saman",
-    "items", "item", "for", "with", "and", "the", "mujhe", "humko", "logo", "log",
-    "price", "rate", "cost", "kya", "kitne", "kitna", "andar", "mein", "me", "under", "karne"
-}
-
-INTENT_TEMPLATES = {
-    "safai": {
-        "title": "Home & Diwali Safai Essentials",
-        "search_items": [
-            {"name": "Lizol Floor Cleaner", "brand": "Lizol", "unit": "1 L", "category": "Groceries", "base_price": 199},
-            {"name": "Harpic Toilet Cleaner", "brand": "Harpic", "unit": "1 L", "category": "Groceries", "base_price": 195},
-            {"name": "Colin Glass Cleaner", "brand": "Colin", "unit": "500 ml", "category": "Groceries", "base_price": 99},
-            {"name": "Vim Dishwash Liquid", "brand": "Vim", "unit": "750 ml", "category": "Groceries", "base_price": 155},
-            {"name": "Surf Excel Detergent", "brand": "Surf Excel", "unit": "1 kg", "category": "Groceries", "base_price": 215},
-            {"name": "Dettol Antiseptic Liquid", "brand": "Dettol", "unit": "500 ml", "category": "Groceries", "base_price": 189},
-        ],
-        "default_servings": 1
-    },
-    "cleaning": {
-        "title": "Complete Home Cleaning Kit",
-        "search_items": [
-            {"name": "Lizol Floor Cleaner", "brand": "Lizol", "unit": "1 L", "category": "Groceries", "base_price": 199},
-            {"name": "Harpic Toilet Cleaner", "brand": "Harpic", "unit": "1 L", "category": "Groceries", "base_price": 195},
-            {"name": "Colin Glass Cleaner", "brand": "Colin", "unit": "500 ml", "category": "Groceries", "base_price": 99},
-            {"name": "Vim Dishwash Liquid", "brand": "Vim", "unit": "750 ml", "category": "Groceries", "base_price": 155},
-        ],
-        "default_servings": 1
-    },
-    "diwali": {
-        "title": "Diwali Safai & Home Care Basket",
-        "search_items": [
-            {"name": "Lizol Floor Cleaner", "brand": "Lizol", "unit": "1 L", "category": "Groceries", "base_price": 199},
-            {"name": "Harpic Toilet Cleaner", "brand": "Harpic", "unit": "1 L", "category": "Groceries", "base_price": 195},
-            {"name": "Colin Glass Cleaner", "brand": "Colin", "unit": "500 ml", "category": "Groceries", "base_price": 99},
-            {"name": "Vim Dishwash Liquid", "brand": "Vim", "unit": "750 ml", "category": "Groceries", "base_price": 155},
-            {"name": "Surf Excel Detergent", "brand": "Surf Excel", "unit": "1 kg", "category": "Groceries", "base_price": 215},
-        ],
-        "default_servings": 1
-    },
-    "pakora": {
-        "title": "Pakora & Chai Ingredients",
-        "search_items": [
-            {"name": "Fortune Besan", "brand": "Fortune", "unit": "500 g", "category": "Groceries", "base_price": 58},
-            {"name": "Fresh Onion", "brand": "Fresh", "unit": "1 kg", "category": "Groceries", "base_price": 36},
-            {"name": "Fortune Sunflower Oil", "brand": "Fortune", "unit": "1 L", "category": "Groceries", "base_price": 135},
-            {"name": "Tata Salt", "brand": "Tata", "unit": "1 kg", "category": "Groceries", "base_price": 28},
-            {"name": "Everest Garam Masala", "brand": "Everest", "unit": "100 g", "category": "Groceries", "base_price": 86},
-            {"name": "Tata Tea Gold", "brand": "Tata", "unit": "500 g", "category": "Beverages", "base_price": 265},
-        ],
-        "default_servings": 4
-    },
-    "pakoda": {
-        "title": "Pakoda & Chai Ingredients",
-        "search_items": [
-            {"name": "Fortune Besan", "brand": "Fortune", "unit": "500 g", "category": "Groceries", "base_price": 58},
-            {"name": "Fresh Onion", "brand": "Fresh", "unit": "1 kg", "category": "Groceries", "base_price": 36},
-            {"name": "Fortune Sunflower Oil", "brand": "Fortune", "unit": "1 L", "category": "Groceries", "base_price": 135},
-            {"name": "Tata Salt", "brand": "Tata", "unit": "1 kg", "category": "Groceries", "base_price": 28},
-            {"name": "Everest Garam Masala", "brand": "Everest", "unit": "100 g", "category": "Groceries", "base_price": 86},
-            {"name": "Tata Tea Gold", "brand": "Tata", "unit": "500 g", "category": "Beverages", "base_price": 265},
-        ],
-        "default_servings": 4
-    },
-    "paneer": {
-        "title": "Paneer Dish Ingredients",
-        "search_items": [
-            {"name": "Amul Fresh Paneer", "brand": "Amul", "unit": "200 g", "category": "Dairy", "base_price": 92},
-            {"name": "Amul Butter", "brand": "Amul", "unit": "500 g", "category": "Dairy", "base_price": 275},
-            {"name": "Fresh Tomato", "brand": "Fresh", "unit": "1 kg", "category": "Groceries", "base_price": 40},
-            {"name": "Fresh Onion", "brand": "Fresh", "unit": "1 kg", "category": "Groceries", "base_price": 36},
-            {"name": "MDH Kitchen King", "brand": "MDH", "unit": "100 g", "category": "Groceries", "base_price": 84},
-            {"name": "Aashirvaad Atta", "brand": "ITC", "unit": "5 kg", "category": "Groceries", "base_price": 235},
-        ],
-        "default_servings": 4
-    },
-    "breakfast": {
-        "title": "Smart Breakfast Combo",
-        "search_items": [
-            {"name": "Amul Taaza Milk", "brand": "Amul", "unit": "500 ml", "category": "Dairy", "base_price": 28},
-            {"name": "Britannia Bread", "brand": "Britannia", "unit": "400 g", "category": "Bakery", "base_price": 45},
-            {"name": "Amul Butter", "brand": "Amul", "unit": "500 g", "category": "Dairy", "base_price": 275},
-            {"name": "Tata Tea Gold", "brand": "Tata", "unit": "500 g", "category": "Beverages", "base_price": 265},
-            {"name": "Good Day Cookies", "brand": "Britannia", "unit": "200 g", "category": "Snacks", "base_price": 45},
-        ],
-        "default_servings": 2
-    },
-    "nashta": {
-        "title": "Morning Nashta Basket",
-        "search_items": [
-            {"name": "Amul Taaza Milk", "brand": "Amul", "unit": "500 ml", "category": "Dairy", "base_price": 28},
-            {"name": "Britannia Bread", "brand": "Britannia", "unit": "400 g", "category": "Bakery", "base_price": 45},
-            {"name": "Red Label Tea", "brand": "Brooke Bond", "unit": "500 g", "category": "Beverages", "base_price": 245},
-            {"name": "Parle-G", "brand": "Parle", "unit": "800 g", "category": "Snacks", "base_price": 85},
-        ],
-        "default_servings": 2
-    },
-    "chai": {
-        "title": "Evening Chai & Snacks Combo",
-        "search_items": [
-            {"name": "Tata Tea Gold", "brand": "Tata", "unit": "500 g", "category": "Beverages", "base_price": 265},
-            {"name": "Amul Taaza Milk", "brand": "Amul", "unit": "500 ml", "category": "Dairy", "base_price": 28},
-            {"name": "Britannia Marie Gold", "brand": "Britannia", "unit": "250 g", "category": "Snacks", "base_price": 40},
-            {"name": "Good Day Cookies", "brand": "Britannia", "unit": "200 g", "category": "Snacks", "base_price": 45},
-        ],
-        "default_servings": 2
-    },
-    "dal": {
-        "title": "Dal Chawal / Ghar Ka Khana",
-        "search_items": [
-            {"name": "Tata Sampann Toor Dal", "brand": "Tata Sampann", "unit": "1 kg", "category": "Groceries", "base_price": 168},
-            {"name": "India Gate Basmati Rice", "brand": "India Gate", "unit": "5 kg", "category": "Groceries", "base_price": 540},
-            {"name": "Amul Pure Ghee", "brand": "Amul", "unit": "500 ml", "category": "Dairy", "base_price": 315},
-            {"name": "Tata Salt", "brand": "Tata", "unit": "1 kg", "category": "Groceries", "base_price": 28},
-            {"name": "Everest Garam Masala", "brand": "Everest", "unit": "100 g", "category": "Groceries", "base_price": 86},
-        ],
-        "default_servings": 4
-    },
-    "biryani": {
-        "title": "Veg / Paneer Biryani Ingredients",
-        "search_items": [
-            {"name": "India Gate Basmati Rice", "brand": "India Gate", "unit": "5 kg", "category": "Groceries", "base_price": 540},
-            {"name": "Amul Fresh Paneer", "brand": "Amul", "unit": "200 g", "category": "Dairy", "base_price": 92},
-            {"name": "Amul Masti Dahi", "brand": "Amul", "unit": "400 g", "category": "Dairy", "base_price": 35},
-            {"name": "Amul Pure Ghee", "brand": "Amul", "unit": "500 ml", "category": "Dairy", "base_price": 315},
-            {"name": "Everest Garam Masala", "brand": "Everest", "unit": "100 g", "category": "Groceries", "base_price": 86},
-        ],
-        "default_servings": 4
-    }
-}
-
-
-def is_food_item(name: str, brand: str = "") -> bool:
-    text = f"{name} {brand}".lower()
-    return not any(word in text for word in NON_FOOD_WORDS)
-
-
-def extract_budget(text: str) -> Optional[float]:
-    patterns = [
-        r"(?:₹|rs\.?|inr)\s*(\d+(?:\.\d+)?)",
-        r"(\d+(?:\.\d+)?)\s*(?:₹|rs\.?|rupees|rupaye|rupaya|mein|me|ke andar|under|below|budget)",
-        r"(?:under|below|within|budget|max)\s*(?:₹|rs\.?)?\s*(\d+(?:\.\d+)?)"
-    ]
-    for pat in patterns:
-        match = re.search(pat, text, re.IGNORECASE)
-        if match:
-            val = float(match.group(1))
-            if val >= 20:
-                return val
-    return None
-
-
-def extract_servings(text: str) -> int:
-    match = re.search(r"(\d+)\s*(?:logo|log|logon|people|person|persons|serving|servings|members)", text, re.IGNORECASE)
-    if match:
-        count = int(match.group(1))
-        return max(1, min(count, 20))
-    return 2
-
-
-def plan_basket_with_gemini(prompt_raw: str) -> Optional[dict]:
-    """Uses Gemini 2.5 Flash + Google Search Grounding to convert ANY Hindi/Hinglish/English query into real Indian products."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        return None
-
-    system_prompt = (
-        "You are SmartCart AI Grocery & Household Shopping Assistant for India.\n"
-        f"User Request: '{prompt_raw}'\n"
-        "Understand the user's intent (whether it is a recipe like pakora/paneer, home cleaning like Diwali safai, puja items, snacks, or a budget request).\n"
-        "Use Google Search to select 4 to 6 REAL, specific Indian retail products (with real brand names like Lizol, Harpic, Surf Excel, Vim, Fortune, Amul, Tata, Britannia) and their ACTUAL current Indian prices in INR (₹).\n"
-        "CRITICAL RULES:\n"
-        "- NEVER use the user's sentence or Hindi verbs (like 'Diwali Safai Karne') as a product name.\n"
-        "- If the user asks for food/recipes, ONLY return edible ingredients.\n"
-        "- If the user asks for cleaning/safai/household items, ONLY return cleaning/household products.\n"
-        "- Strictly respect any budget mentioned by the user.\n"
-        "Respond ONLY with valid JSON:\n"
-        "{\n"
-        '  "title": "Short Basket Title",\n'
-        '  "summary": "Helpful 1-line Hinglish summary",\n'
-        '  "items": [\n'
-        '    {"name": "Lizol Floor Cleaner", "brand": "Lizol", "unit": "1 L", "category": "Groceries", "base_price": 199, "quantity": 1}\n'
-        "  ]\n"
-        "}"
+@router.get("/status")
+def check_gemini_status():
+    """Diagnostic endpoint to verify GEMINI_API_KEY is active and working on Render."""
+    parsed, _, err = call_gemini_json(
+        'Reply strictly with JSON: {"status": "connected", "model": "gemini-2.5-flash"}',
+        use_google_search=False,
+        timeout=10
     )
+    if err or not parsed:
+        return {"ok": False, "error": err or "Unknown Gemini error"}
+    return {"ok": True, "details": parsed}
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    body = {
-        "contents": [{"parts": [{"text": system_prompt}]}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.2}
+
+@router.post("/cleanup-and-resync")
+def cleanup_and_resync(db: Session = Depends(get_db)):
+    """Removes any junk sentence-products via Gemini and marks stale products for live price/photo resync."""
+    cleanup_res = cleanup_junk_products_with_gemini(db)
+    # Mark all products unsynced so they re-fetch real Gemini prices and photos cleanly
+    db.query(Product).update({Product.live_synced: False})
+    db.commit()
+    return {
+        "status": "cleaned_and_queued_for_live_sync",
+        "deleted_junk": cleanup_res.get("deleted", []),
+        "remaining_products": cleanup_res.get("remaining", 0)
     }
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=18) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return parse_json_block(raw_text)
-    except Exception as e:
-        print("Gemini basket planner fallback:", e)
-        return None
 
 
 @router.post("/refresh-products-live")
@@ -272,8 +75,8 @@ def refresh_products_live(payload: RefreshProductsRequest, db: Session = Depends
     if payload.product_ids:
         products = db.query(Product).filter(Product.id.in_(payload.product_ids)).all()
         for p in products:
-            if not p.live_synced or not p.image:
-                sync_single_product_live(db, p, force=False)
+            if payload.force or not p.live_synced or not p.image or not p.description:
+                sync_single_product_live(db, p, force=bool(payload.force))
                 synced_count += 1
     else:
         limit = max(1, min(payload.batch_limit or 6, 12))
@@ -350,7 +153,7 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
     if not prompt_raw:
         return {
             "title": "SmartCart AI Assistant",
-            "summary": "Kuch type karein — jaise 'Pakora banana h', 'Diwali ki safai ka saman', ya '₹500 ke andar breakfast'.",
+            "summary": "Kuch type karein — jaise 'Puja ka saman lena h', 'Diwali safai', '4 logo ke liye paneer', ya '₹500 ke andar breakfast'.",
             "items": [],
             "store_comparison": [],
             "cheapest_store": None,
@@ -358,106 +161,91 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
             "total_estimated": 0
         }
 
-    prompt_lower = prompt_raw.lower()
-    budget = extract_budget(prompt_lower)
-    servings = extract_servings(prompt_lower)
-    is_household_query = any(w in prompt_lower for w in HOUSEHOLD_INTENT_WORDS)
-
     categories = {c.id: c.name for c in db.query(Category).all()}
     store_map = {s.id: s.name for s in db.query(Store).all()}
 
+    # Provide existing catalog names so Gemini can match existing products or introduce real new ones
+    existing_catalog = [
+        {"name": p.name, "brand": p.brand, "unit": p.unit}
+        for p in db.query(Product).limit(60).all()
+    ]
+
+    ai_prompt = (
+        "You are SmartCart AI, an intelligent Indian Grocery, Puja, Household & Recipe Shopping Assistant.\n"
+        f"User Query: '{prompt_raw}'\n"
+        f"Existing Store Catalog Reference (reuse exact names if they fit, otherwise suggest real Indian retail products): {json.dumps(existing_catalog)}\n\n"
+        "Your Task:\n"
+        "1. Understand the user's intent completely in Hindi, Hinglish, or English (recipes, servings, puja samagri, home cleaning, party snacks, personal care, budget limits in ₹).\n"
+        "2. Use Google Search to pick 4 to 6 REAL, specific Indian retail products (with authentic brands like Mangaldeep, Cycle, Amul, Fortune, Tata, Lizol, Harpic, Britannia) and their ACTUAL current selling prices in INR (₹) across Indian stores (Blinkit, Zepto, Swiggy Instamart, BigBasket, JioMart, DMart, Amazon, Flipkart).\n"
+        "3. Strictly respect any budget limit mentioned by the user (sum of base_price * quantity <= budget).\n"
+        "4. Never output the user's raw sentence or Hindi verbs as a product name.\n"
+        "5. Provide accurate, category-specific metadata for each item (shelf_life, ingredients/composition, storage_instructions, about, is_packaged_food, image_search_query, wikimedia_query).\n\n"
+        "Respond ONLY with valid JSON in this exact structure:\n"
+        "{\n"
+        '  "title": "Clear Basket Title",\n'
+        '  "summary": "Helpful 1-line Hinglish explanation of the selected basket",\n'
+        '  "budget": null,\n'
+        '  "servings": 2,\n'
+        '  "items": [\n'
+        "    {\n"
+        '      "name": "Mangaldeep Puja Agarbatti",\n'
+        '      "brand": "Mangaldeep",\n'
+        '      "unit": "100 g",\n'
+        '      "category": "Groceries",\n'
+        '      "base_price": 55,\n'
+        '      "store_prices": {"blinkit": 56, "zepto": 58, "instamart": 56, "bigbasket": 54, "jiomart": 53, "dmart": 52, "amazon": 55, "flipkart": 55},\n'
+        '      "quantity": 1,\n'
+        '      "is_packaged_food": false,\n'
+        '      "image_search_query": "Mangaldeep Puja Agarbatti incense sticks box India",\n'
+        '      "wikimedia_query": "Incense sticks",\n'
+        '      "about": "Fragrant incense sticks crafted for daily prayers and festive rituals.",\n'
+        '      "shelf_life": "Best before 24 months from date of manufacture",\n'
+        '      "ingredients": "Natural aromatic herbs, bamboo sticks and essential oils",\n'
+        '      "storage_instructions": "Store in a cool, dry place away from moisture",\n'
+        '      "country_of_origin": "India"\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    ai_plan, grounded_urls, err = call_gemini_json(ai_prompt, use_google_search=True, timeout=20)
+
+    if err or not ai_plan or not isinstance(ai_plan.get("items"), list):
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini AI could not process the request ({err or 'Invalid AI response'}). Check GEMINI_API_KEY on Render."
+        )
+
+    title = ai_plan.get("title") or "SmartCart AI Basket"
+    summary = ai_plan.get("summary") or ""
+    budget = ai_plan.get("budget")
+    servings = ai_plan.get("servings") or 2
+
     selected_entries = []
-    title = "SmartCart AI Basket"
-    summary = ""
+    running_total = 0.0
 
-    # 1. Try Gemini 2.5 Flash + Google Search Grounding FIRST
-    ai_plan = plan_basket_with_gemini(prompt_raw)
-    if ai_plan and isinstance(ai_plan.get("items"), list) and ai_plan["items"]:
-        title = ai_plan.get("title") or title
-        summary = ai_plan.get("summary") or ""
-        running_total = 0.0
+    for entry in ai_plan["items"]:
+        if not entry.get("name") or float(entry.get("base_price") or 0) <= 0:
+            continue
 
-        for entry in ai_plan["items"]:
-            p_name = str(entry.get("name") or "").strip()
-            if not is_valid_product_name(p_name):
-                continue
-            if not is_household_query and not is_food_item(p_name, entry.get("brand", "")):
-                continue
+        qty = max(1, int(entry.get("quantity", 1)))
+        prod = save_gemini_product_to_db(db, entry, grounded_urls=grounded_urls)
+        if not prod:
+            continue
 
-            qty = max(1, int(entry.get("quantity", 1)))
-            prod = upsert_google_discovered_item(db, entry)
-            if not prod:
-                continue
+        built = build_product_payload(db, prod, categories, store_map, quantity=qty, reason="Gemini Google Search")
+        if not built:
+            continue
 
-            built = build_product_payload(db, prod, categories, store_map, quantity=qty, reason="Google Live Price")
-            if not built:
+        if budget and (running_total + built["min_price"] * qty) > float(budget):
+            qty = 1
+            built["quantity"] = 1
+            if (running_total + built["min_price"]) > float(budget):
                 continue
 
-            cost = built["min_price"] * qty
-            if budget and (running_total + cost) > budget:
-                continue
-            running_total += cost
-            selected_entries.append(built)
+        running_total += built["min_price"] * qty
+        selected_entries.append(built)
 
-    # 2. Smart Intent Template Fallback (if Gemini key not set or rate-limited)
-    if not selected_entries:
-        matched_template = None
-        for key, tpl in INTENT_TEMPLATES.items():
-            if key in prompt_lower:
-                matched_template = tpl
-                break
-
-        candidate_items = []
-        if matched_template:
-            title = matched_template["title"] if is_household_query else f"{matched_template['title']} ({servings} Servings)"
-            candidate_items = matched_template["search_items"]
-        else:
-            words = [
-                w for w in re.findall(r"[a-zA-Z]+", prompt_lower)
-                if len(w) > 2 and w not in HINDI_STOPWORDS
-            ]
-            if words:
-                q_str = " ".join(words)
-                if is_valid_product_name(q_str):
-                    discovered = discover_products_from_google(db, q_str)
-                    for d_prod in discovered:
-                        built = build_product_payload(db, d_prod, categories, store_map, quantity=1, reason="Google Verified")
-                        if built:
-                            selected_entries.append(built)
-                    title = f"Smart Basket: {q_str.title()}"
-            elif budget:
-                title = f"Smart Essentials Under ₹{int(budget)}"
-                candidate_items = INTENT_TEMPLATES["breakfast"]["search_items"]
-
-        running_total = 0.0
-        for item_spec in candidate_items:
-            prod = upsert_google_discovered_item(db, item_spec)
-            if not prod:
-                continue
-
-            qty = 2 if (not is_household_query and servings >= 4 and any(k in prod.name.lower() for k in ["paneer", "milk", "bread", "dahi", "besan"])) else 1
-            built = build_product_payload(db, prod, categories, store_map, quantity=qty, reason="Google Live Price")
-            if not built:
-                continue
-
-            if budget and (built["min_price"] * qty) > budget:
-                qty = 1
-                built["quantity"] = 1
-
-            cost = built["min_price"] * qty
-            if budget and (running_total + cost) > budget:
-                continue
-
-            running_total += cost
-            selected_entries.append(built)
-
-        if selected_entries:
-            budget_note = f" (₹{int(budget)} budget ke andar)" if budget else ""
-            summary = f"Google se live prices aur actual product details fetch karke {len(selected_entries)} items select kiye gaye hain{budget_note}."
-        else:
-            summary = "Is request ke liye exact retail products nahi mile — thoda clear naam (jaise 'Diwali safai saman' ya 'Paneer recipe') likh kar try karein."
-
-    # 3. Store-Wise Price Comparison
     store_totals = {}
     for item in selected_entries:
         qty = item["quantity"]
