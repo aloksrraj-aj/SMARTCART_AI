@@ -8,6 +8,7 @@ import Compare from "./pages/Compare";
 import Cart from "./pages/Cart";
 import ProtectedRoute from "./components/ProtectedRoute";
 import ChangePassword from "./pages/ChangePassword";
+import ForgotPassword from "./pages/ForgotPassword";
 import Payment from "./pages/Payment";
 import ProductDetails from "./pages/ProductDetails";
 import Orders from "./pages/Orders";
@@ -94,6 +95,10 @@ function App() {
                             <ChangePassword />
                         </ProtectedRoute>
                     }
+                />
+               <Route
+                    path="/forgot-password"
+                    element={<ForgotPassword />}
                 />
 
             </Routes>
