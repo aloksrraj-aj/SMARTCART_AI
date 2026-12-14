@@ -4,13 +4,13 @@ import toast from "react-hot-toast";
 import api from "../services/api";
 
 const QUICK_PROMPTS = [
+    "Pakora banana h",
     "4 logo ke liye paneer banana hai",
     "₹500 ke andar breakfast items batao",
-    "Evening chai aur snacks under ₹250",
     "Dal chawal ke liye saman"
 ];
 
-function AiGroceryAssistant() {
+function AiGroceryAssistant({ onCatalogUpdated }) {
     const navigate = useNavigate();
 
     const [prompt, setPrompt] = useState("");
@@ -20,7 +20,7 @@ function AiGroceryAssistant() {
     const handleAskAI = async (customPrompt) => {
         const finalPrompt = (customPrompt ?? prompt).trim();
         if (!finalPrompt) {
-            toast.error("Pehle apni zaroorat ya budget likhein");
+            toast.error("Pehle apni zaroorat ya product likhein");
             return;
         }
 
@@ -36,6 +36,9 @@ function AiGroceryAssistant() {
                 pincode: savedPincode
             });
             setResult(data);
+            if (onCatalogUpdated) {
+                onCatalogUpdated();
+            }
         } catch (error) {
             console.error(error);
             toast.error("AI Assistant abhi response nahi de pa raha");
@@ -132,13 +135,7 @@ function AiGroceryAssistant() {
                     marginBottom: "12px"
                 }}
             >
-                <h2
-                    style={{
-                        margin: 0,
-                        color: "#355C4A",
-                        fontSize: "22px"
-                    }}
-                >
+                <h2 style={{ margin: 0, color: "#355C4A", fontSize: "22px" }}>
                     ✨ AI Smart Grocery & Recipe Assistant
                 </h2>
                 <span
@@ -155,13 +152,7 @@ function AiGroceryAssistant() {
                 </span>
             </div>
 
-            <p
-                style={{
-                    margin: "0 0 16px 0",
-                    color: "#555",
-                    fontSize: "14px"
-                }}
-            >
+            <p style={{ margin: "0 0 16px 0", color: "#555", fontSize: "14px" }}>
                 Recipe ya budget likhein — AI automatic ingredients list bana kar sabse sasta store compare karega.
             </p>
 
@@ -176,7 +167,7 @@ function AiGroceryAssistant() {
             >
                 <input
                     type="text"
-                    placeholder='e.g. "4 logo ke liye paneer banana hai" ya "₹500 ke andar breakfast items batao"'
+                    placeholder='e.g. "Pakora banana h", "4 logo ke liye paneer banana hai", ya "₹500 ke andar breakfast"'
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && handleAskAI()}
@@ -208,13 +199,7 @@ function AiGroceryAssistant() {
             </div>
 
             {/* Quick Suggestion Chips */}
-            <div
-                style={{
-                    display: "flex",
-                    gap: "8px",
-                    flexWrap: "wrap"
-                }}
-            >
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                 {QUICK_PROMPTS.map((chip) => (
                     <button
                         key={chip}
@@ -235,7 +220,7 @@ function AiGroceryAssistant() {
                 ))}
             </div>
 
-            {/* AI Result Box */}
+            {/* AI Result Box (100% Native App Items) */}
             {result && (
                 <div
                     style={{
@@ -287,7 +272,6 @@ function AiGroceryAssistant() {
                         )}
                     </div>
 
-                    {/* Suggested Items Grid */}
                     {result.items?.length > 0 && (
                         <>
                             <div
@@ -301,11 +285,13 @@ function AiGroceryAssistant() {
                                 {result.items.map((item) => (
                                     <div
                                         key={item.id}
+                                        onClick={() => navigate(`/product/${item.id}`)}
                                         style={{
                                             background: "#FFFFFF",
                                             border: "1px solid #E2E8E5",
                                             borderRadius: "12px",
-                                            padding: "12px",
+                                            padding: "14px",
+                                            cursor: "pointer",
                                             display: "flex",
                                             flexDirection: "column",
                                             justifyContent: "space-between"
@@ -331,7 +317,10 @@ function AiGroceryAssistant() {
                                         </div>
 
                                         <button
-                                            onClick={() => handleAddSingleItem(item)}
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                handleAddSingleItem(item);
+                                            }}
                                             style={{
                                                 marginTop: "10px",
                                                 padding: "7px 12px",
@@ -350,7 +339,6 @@ function AiGroceryAssistant() {
                                 ))}
                             </div>
 
-                            {/* Store Comparison Strip */}
                             {result.store_comparison?.length > 0 && (
                                 <div
                                     style={{
@@ -401,5 +389,4 @@ function AiGroceryAssistant() {
         </div>
     );
 }
-
 export default AiGroceryAssistant;

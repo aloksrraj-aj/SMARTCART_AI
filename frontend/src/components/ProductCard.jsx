@@ -1,6 +1,11 @@
 import Button from "./Button";
 
 function ProductCard({ product, onCompare, onAddToCart }) {
+    const initialImage =
+        product.image && product.image.startsWith("http")
+            ? product.image
+            : `/images/${product.name}.jpeg`;
+
     return (
         <div
             onClick={onCompare}
@@ -41,11 +46,13 @@ function ProductCard({ product, onCompare, onAddToCart }) {
                     }}
                 >
                     <img
-                        src={`/images/${product.name}.jpeg`}
+                        src={initialImage}
                         alt={product.name}
                         onError={(e) => {
-                            e.currentTarget.src =
-                                "https://placehold.co/150x150?text=No+Image";
+                            e.currentTarget.onerror = null;
+                            e.currentTarget.src = `https://placehold.co/160x160/F3F8F5/355C4A?text=${encodeURIComponent(
+                                product.name
+                            )}`;
                         }}
                         style={{
                             width: "140px",
