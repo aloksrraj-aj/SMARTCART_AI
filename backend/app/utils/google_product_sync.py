@@ -43,12 +43,9 @@ BAD_IMAGE_PATTERNS = (
     "wikimedia.org",
     "wikipedia.org",
     "favicon",
-    "logo",
     "sprite",
     "avatar",
     "placeholder",
-    "icon",
-    "banner",
 )
 
 
@@ -68,7 +65,7 @@ def format_full_product_title(name: str, brand: str = "") -> str:
 
 
 def auto_clean_stale_records(db: Session):
-    """Runs once on startup: removes junk sentence-products and wipes bad Wikipedia/GIF image URLs."""
+    """Runs once on startup: removes junk sentence-products and wipes old broken image URLs."""
     try:
         all_prods = db.query(Product).all()
         changed = False
@@ -91,7 +88,7 @@ def auto_clean_stale_records(db: Session):
 
 
 def ensure_product_columns(db: Session):
-    """Runs only ONCE per server process so API endpoints stay fast."""
+    """Runs only once per server process so API endpoints stay fast."""
     global _SCHEMA_READY
     if _SCHEMA_READY:
         return
@@ -258,14 +255,53 @@ def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int =
     return None, [], last_error
 
 
+def fetch_serper_product_image(name: str, brand: str = "", unit: str = "") -> Optional[str]:
+    """Fetches real Indian product packshot via Serper.dev Google Images API (reliable Google CDN thumbnails)."""
+    serper_key = (os.getenv("SERPER_API_KEY") or "").strip().strip('"').strip("'")
+    if not serper_key:
+        return None
+
+    full_title = format_full_product_title(name, brand)
+    query_str = f"{full_title} {unit} India product".strip()
+
+    req = urllib.request.Request(
+        "https://google.serper.dev/images",
+        data=json.dumps({
+            "q": query_str,
+            "gl": "in",
+            "hl": "en",
+            "num": 5
+        }).encode("utf-8"),
+        headers={
+            "X-API-KEY": serper_key,
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5, context=SSL_CTX) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            for img_item in (data.get("images") or []):
+                # Prefer Google CDN thumbnailUrl (fast, small, never hotlink-blocked)
+                thumb = img_item.get("thumbnailUrl")
+                if is_valid_image_url(thumb):
+                    return thumb
+                direct = img_item.get("imageUrl")
+                if is_valid_image_url(direct):
+                    return direct
+    except Exception as e:
+        print("Serper image lookup skipped:", e)
+    return None
+
+
 def fetch_strict_openfoodfacts_image(name: str, brand: str = "") -> Optional[str]:
-    """Fast, strict OpenFoodFacts India lookup (3s timeout, blocks GIFs and mismatches)."""
+    """Fast, strict OpenFoodFacts India lookup for food items."""
     full_title = format_full_product_title(name, brand)
     query = urllib.parse.quote_plus(full_title)
     url = f"https://in.openfoodfacts.org/cgi/search.pl?search_terms={query}&search_simple=1&action=process&json=1&page_size=4"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "SmartCartAI/2.2 (Indian Grocery Comparison)"}
+        headers={"User-Agent": "SmartCartAI/2.3 (Indian Grocery Comparison)"}
     )
     try:
         with urllib.request.urlopen(req, timeout=3, context=SSL_CTX) as resp:
@@ -293,7 +329,6 @@ def fetch_strict_openfoodfacts_image(name: str, brand: str = "") -> Optional[str
 
 
 def fetch_og_image_from_single_url(target_url: str, expected_tokens: List[str]) -> Optional[str]:
-    """Extracts a verified og:image from a grounded Indian store URL within 2.5 seconds."""
     if not target_url or not target_url.startswith("http"):
         return None
     try:
@@ -309,7 +344,6 @@ def fetch_og_image_from_single_url(target_url: str, expected_tokens: List[str]) 
                 return None
             chunk = resp.read(45000).decode("utf-8", errors="ignore")
             low_chunk = chunk.lower()
-            # Ensure the page actually talks about this product before taking its image
             if expected_tokens and not any(tok in low_chunk for tok in expected_tokens):
                 return None
 
@@ -334,13 +368,20 @@ def fetch_og_image_from_single_url(target_url: str, expected_tokens: List[str]) 
 def resolve_verified_product_image(
     name: str,
     brand: str,
+    unit: str = "",
     is_packaged_food: bool = True,
     grounded_urls: Optional[List[str]] = None
 ) -> Optional[str]:
     """
-    Fast, strict image resolver (never uses Wikipedia/Wikimedia or GIFs).
-    Returns None cleanly if no verified product packshot is found so UI shows a crisp branded badge.
+    Priority order:
+    1. Serper Google Images API (works for ALL products: food, puja, cleaning, vegetables)
+    2. Strict OpenFoodFacts India (free food packshots)
+    3. Grounded store og:image fallback
     """
+    serper_img = fetch_serper_product_image(name, brand, unit)
+    if serper_img:
+        return serper_img
+
     if is_packaged_food:
         off_img = fetch_strict_openfoodfacts_image(name, brand)
         if off_img:
@@ -356,21 +397,38 @@ def resolve_verified_product_image(
     return None
 
 
-def resolve_images_in_parallel(items: List[dict], grounded_urls: Optional[List[str]] = None) -> Dict[str, Optional[str]]:
-    """Resolves verified images for multiple items concurrently in ~3 seconds total."""
+def resolve_images_in_parallel(
+    items: List[dict],
+    grounded_urls: Optional[List[str]] = None,
+    existing_images: Optional[Dict[str, str]] = None
+) -> Dict[str, Optional[str]]:
+    """Resolves missing images concurrently while skipping items already cached in Neon DB."""
     results: Dict[str, Optional[str]] = {}
     if not items:
+        return results
+
+    existing_images = existing_images or {}
+    to_fetch = []
+    for item in items:
+        key = str(item.get("name") or "").strip().lower()
+        if key in existing_images and is_valid_image_url(existing_images[key]):
+            results[key] = existing_images[key]
+        else:
+            to_fetch.append(item)
+
+    if not to_fetch:
         return results
 
     def _worker(item: dict) -> Tuple[str, Optional[str]]:
         name = str(item.get("name") or "").strip()
         brand = str(item.get("brand") or "").strip()
+        unit = str(item.get("unit") or "").strip()
         is_pkg = bool(item.get("is_packaged_food", True))
-        img = resolve_verified_product_image(name, brand, is_packaged_food=is_pkg, grounded_urls=grounded_urls)
+        img = resolve_verified_product_image(name, brand, unit, is_packaged_food=is_pkg, grounded_urls=grounded_urls)
         return name.lower(), img
 
-    with ThreadPoolExecutor(max_workers=min(5, len(items))) as pool:
-        for key, img_url in pool.map(_worker, items):
+    with ThreadPoolExecutor(max_workers=min(5, len(to_fetch))) as pool:
+        for key, img_url in pool.map(_worker, to_fetch):
             results[key] = img_url
 
     return results
@@ -499,7 +557,6 @@ def save_gemini_product_to_db(
 
 
 def batch_sync_products_live(db: Session, products: List[Product]) -> int:
-    """Syncs up to 10 products in ONE single fast Gemini API call instead of 10 slow loops."""
     ensure_product_columns(db)
     if not products:
         return 0
@@ -563,9 +620,13 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
     ensure_product_columns(db)
 
     if product.live_synced and not force and product.description and product.shelf_life:
-        if product.image and not is_valid_image_url(product.image):
-            product.image = None
-            db.commit()
+        # Backfill missing photo quickly without re-calling Gemini
+        if not is_valid_image_url(product.image):
+            img_url = resolve_verified_product_image(product.name, product.brand, product.unit)
+            if img_url:
+                product.image = img_url
+                db.commit()
+                db.refresh(product)
         return product
 
     full_title = format_full_product_title(product.name, product.brand)
@@ -591,9 +652,10 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
 
     parsed, grounded_urls, err = call_gemini_json(prompt, use_google_search=True, timeout=14)
     if parsed and float(parsed.get("base_price") or 0) > 0:
-        img_url = resolve_verified_product_image(
+        img_url = product.image if (not force and is_valid_image_url(product.image)) else resolve_verified_product_image(
             product.name,
             product.brand,
+            product.unit,
             is_packaged_food=bool(parsed.get("is_packaged_food", True)),
             grounded_urls=grounded_urls
         )
@@ -639,7 +701,12 @@ def discover_products_from_google(db: Session, query_text: str) -> List[Product]
         return []
 
     valid_items = [it for it in parsed["products"][:3] if float(it.get("base_price") or 0) > 0 and it.get("name")]
-    img_map = resolve_images_in_parallel(valid_items, grounded_urls=grounded_urls)
+    existing_map = {
+        p.name.lower(): p.image
+        for p in db.query(Product).all()
+        if is_valid_image_url(p.image)
+    }
+    img_map = resolve_images_in_parallel(valid_items, grounded_urls=grounded_urls, existing_images=existing_map)
     stores_cache = db.query(Store).all()
 
     saved_list = []
@@ -663,7 +730,6 @@ def cleanup_junk_products_with_gemini(db: Session) -> dict:
     if not all_prods:
         return {"deleted": [], "remaining": 0}
 
-    # Also clear any remaining invalid/Wikipedia/GIF images immediately
     for p in all_prods:
         if p.image and not is_valid_image_url(p.image):
             p.image = None
@@ -688,6 +754,7 @@ def cleanup_junk_products_with_gemini(db: Session) -> dict:
                 db.query(ProductPrice).filter(ProductPrice.product_id == p.id).delete()
                 db.delete(p)
         db.commit()
+
     return {
         "deleted": deleted_names,
         "remaining": db.query(Product).count(),
