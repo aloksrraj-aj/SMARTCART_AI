@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 import Navbar from "../components/Navbar";
 import api from "../services/api";
@@ -6,6 +7,7 @@ import api from "../services/api";
 function Orders() {
     const [orders, setOrders] = useState([]);
     const [loading, setLoading] = useState(true);
+    const navigate = useNavigate();
 
     useEffect(() => {
         fetchOrders();
@@ -21,6 +23,35 @@ function Orders() {
         } finally {
             setLoading(false);
         }
+    };
+
+    const handleOrderAgain = (order) => {
+        if (!order.items || order.items.length === 0) {
+            toast.error("No items found in this order");
+            return;
+        }
+
+        const existingCart = JSON.parse(localStorage.getItem("cart")) || [];
+        const updatedCart = [...existingCart];
+
+        order.items.forEach((item) => {
+            const alreadyInCart = updatedCart.some(
+                (cartItem) => cartItem.id === item.product_id
+            );
+
+            if (!alreadyInCart) {
+                updatedCart.push({
+                    id: item.product_id,
+                    name: item.product_name,
+                    brand: item.brand || "—",
+                    unit: item.unit || "—",
+                });
+            }
+        });
+
+        localStorage.setItem("cart", JSON.stringify(updatedCart));
+        toast.success("Items added to cart!");
+        navigate("/cart");
     };
 
     return (
@@ -137,6 +168,32 @@ function Orders() {
                                         ))}
                                     </div>
                                 )}
+
+                                <div
+                                    style={{
+                                        marginTop: "14px",
+                                        paddingTop: "12px",
+                                        borderTop: "1px solid #F3F4F6",
+                                        display: "flex",
+                                        justifyContent: "flex-end",
+                                    }}
+                                >
+                                    <button
+                                        onClick={() => handleOrderAgain(order)}
+                                        style={{
+                                            background: "#5F8D7A",
+                                            color: "white",
+                                            border: "none",
+                                            padding: "9px 16px",
+                                            borderRadius: "10px",
+                                            fontWeight: "600",
+                                            fontSize: "14px",
+                                            cursor: "pointer",
+                                        }}
+                                    >
+                                        🔄 Order Again
+                                    </button>
+                                </div>
                             </div>
                         ))}
                     </div>
