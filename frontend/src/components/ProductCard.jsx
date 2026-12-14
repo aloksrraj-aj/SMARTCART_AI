@@ -1,7 +1,7 @@
 import Button from "./Button";
 
 function ProductCard({ product, onCompare, onAddToCart }) {
-    const initialImage =
+    const firstImg =
         product.image && product.image.startsWith("http")
             ? product.image
             : `/images/${product.name}.jpeg`;
@@ -46,13 +46,19 @@ function ProductCard({ product, onCompare, onAddToCart }) {
                     }}
                 >
                     <img
-                        src={initialImage}
+                        src={firstImg}
                         alt={product.name}
                         onError={(e) => {
-                            e.currentTarget.onerror = null;
-                            e.currentTarget.src = `https://placehold.co/160x160/F3F8F5/355C4A?text=${encodeURIComponent(
-                                product.name
-                            )}`;
+                            const step = e.currentTarget.dataset.step || "0";
+                            if (step === "0" && product.image && product.image.startsWith("http")) {
+                                e.currentTarget.dataset.step = "1";
+                                e.currentTarget.src = `/images/${product.name}.jpeg`;
+                            } else {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src = `https://placehold.co/160x160/F3F8F5/355C4A?text=${encodeURIComponent(
+                                    product.name
+                                )}`;
+                            }
                         }}
                         style={{
                             width: "140px",
@@ -104,7 +110,7 @@ function ProductCard({ product, onCompare, onAddToCart }) {
                         fontWeight: 600
                     }}
                 >
-                    Compare prices
+                    Compare live prices
                 </div>
             </div>
 

@@ -13,6 +13,7 @@ function Cart() {
     const [comparison, setComparison] = useState([]);
     const [unavailableStores, setUnavailableStores] = useState([]);
     const [hasCompared, setHasCompared] = useState(false);
+    const [comparing, setComparing] = useState(false);
     const [loadingStore, setLoadingStore] = useState(null);
 
     const [pincode, setPincode] = useState("");
@@ -97,8 +98,16 @@ function Cart() {
         }
 
         try {
+            setComparing(true);
+            const productIds = cart.map((item) => item.id);
+
+            // Sync live Google prices for any cart item that still had stale DB prices
+            await api.post("/ai/refresh-products-live", {
+                product_ids: productIds,
+            }).catch(() => {});
+
             const response = await api.post("/cart/compare", {
-                products: cart.map((item) => item.id),
+                products: productIds,
                 pincode: locationInfo?.pincode || null,
                 city: locationInfo?.city || null,
             });
@@ -106,10 +115,12 @@ function Cart() {
             setComparison(response.data.all_stores || []);
             setUnavailableStores(response.data.unavailable_stores || []);
             setHasCompared(true);
-            toast.success("Comparison completed");
+            toast.success("Live Google comparison completed");
         } catch (error) {
             console.log(error);
             toast.error("Unable to compare cart");
+        } finally {
+            setComparing(false);
         }
     };
 
@@ -306,74 +317,89 @@ function Cart() {
                             gap: "20px",
                         }}
                     >
-                        {cart.map((product) => (
-                            <div
-                                key={product.id}
-                                style={{
-                                    background: "#FFFFFF",
-                                    borderRadius: "16px",
-                                    padding: "18px",
-                                    border: "1px solid #E5E7EB",
-                                    boxShadow: "0 6px 15px rgba(0,0,0,0.08)",
-                                }}
-                            >
+                        {cart.map((product) => {
+                            const imgSrc =
+                                product.image && product.image.startsWith("http")
+                                    ? product.image
+                                    : `/images/${product.name}.jpeg`;
+
+                            return (
                                 <div
+                                    key={product.id}
                                     style={{
-                                        display: "flex",
-                                        alignItems: "center",
-                                        gap: "18px",
+                                        background: "#FFFFFF",
+                                        borderRadius: "16px",
+                                        padding: "18px",
+                                        border: "1px solid #E5E7EB",
+                                        boxShadow: "0 6px 15px rgba(0,0,0,0.08)",
                                     }}
                                 >
-                                    <img
-                                        src={`/images/${product.name}.jpeg`}
-                                        alt={product.name}
-                                        onError={(e) => {
-                                            e.currentTarget.src =
-                                                "https://placehold.co/100x100?text=No+Image";
-                                        }}
+                                    <div
                                         style={{
-                                            width: "90px",
-                                            height: "90px",
-                                            objectFit: "contain",
-                                            borderRadius: "10px",
-                                            background: "#F8F8F8",
-                                            padding: "5px",
+                                            display: "flex",
+                                            alignItems: "center",
+                                            gap: "18px",
                                         }}
-                                    />
-
-                                    <div style={{ flex: 1 }}>
-                                        <h2
-                                            style={{
-                                                margin: 0,
-                                                color: "#355C4A",
-                                                fontSize: "20px",
+                                    >
+                                        <img
+                                            src={imgSrc}
+                                            alt={product.name}
+                                            onError={(e) => {
+                                                const step = e.currentTarget.dataset.step || "0";
+                                                if (step === "0" && product.image && product.image.startsWith("http")) {
+                                                    e.currentTarget.dataset.step = "1";
+                                                    e.currentTarget.src = `/images/${product.name}.jpeg`;
+                                                } else {
+                                                    e.currentTarget.onerror = null;
+                                                    e.currentTarget.src = `https://placehold.co/100x100/F3F8F5/355C4A?text=${encodeURIComponent(
+                                                        product.name
+                                                    )}`;
+                                                }
                                             }}
-                                        >
-                                            {product.name}
-                                        </h2>
+                                            style={{
+                                                width: "90px",
+                                                height: "90px",
+                                                objectFit: "contain",
+                                                borderRadius: "10px",
+                                                background: "#F8F8F8",
+                                                padding: "5px",
+                                            }}
+                                        />
 
-                                        <p style={{ marginTop: "8px", color: "#666", marginBottom: "4px" }}>
-                                            <strong>Brand:</strong> {product.brand}
-                                        </p>
+                                        <div style={{ flex: 1 }}>
+                                            <h2
+                                                style={{
+                                                    margin: 0,
+                                                    color: "#355C4A",
+                                                    fontSize: "20px",
+                                                }}
+                                            >
+                                                {product.name}
+                                            </h2>
 
-                                        <p style={{ marginTop: "4px", color: "#666", marginBottom: "10px" }}>
-                                            <strong>Unit:</strong> {product.unit}
-                                        </p>
+                                            <p style={{ marginTop: "8px", color: "#666", marginBottom: "4px" }}>
+                                                <strong>Brand:</strong> {product.brand}
+                                            </p>
 
-                                        <Button onClick={() => removeFromCart(product.id)}>
-                                            Remove
-                                        </Button>
+                                            <p style={{ marginTop: "4px", color: "#666", marginBottom: "10px" }}>
+                                                <strong>Unit:</strong> {product.unit}
+                                            </p>
+
+                                            <Button onClick={() => removeFromCart(product.id)}>
+                                                Remove
+                                            </Button>
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
-                        ))}
+                            );
+                        })}
                     </div>
                 )}
 
                 {cart.length > 0 && (
                     <div style={{ marginTop: "35px" }}>
-                        <Button fullWidth onClick={compareCart}>
-                            Compare My Cart
+                        <Button fullWidth onClick={compareCart} disabled={comparing}>
+                            {comparing ? "Fetching Live Google Prices..." : "Compare My Cart"}
                         </Button>
                     </div>
                 )}

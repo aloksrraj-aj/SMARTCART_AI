@@ -41,16 +41,20 @@ function Home() {
     }, []);
 
     const initializeCatalog = async () => {
+        await loadProducts();
+
         try {
-            // Auto-fix unrealistic seed prices in DB once per session
-            if (!sessionStorage.getItem("prices_synced_v1")) {
-                await api.post("/ai/sync-realistic-prices").catch(() => {});
-                sessionStorage.setItem("prices_synced_v1", "true");
+            if (!sessionStorage.getItem("live_catalog_synced_v2")) {
+                sessionStorage.setItem("live_catalog_synced_v2", "true");
+                const res = await api
+                    .post("/ai/refresh-products-live", { batch_limit: 8 })
+                    .catch(() => null);
+                if (res?.data?.synced_count > 0) {
+                    await loadProducts();
+                }
             }
-            await loadProducts();
         } catch (error) {
             console.log(error);
-            loadProducts();
         }
     };
 

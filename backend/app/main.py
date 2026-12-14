@@ -2,6 +2,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.database.connection import engine
+from app.database.connection import engine, SessionLocal
+from app.utils.google_product_sync import ensure_product_columns
 from app.database.base import Base
 
 from app.models.user import User
@@ -25,6 +27,11 @@ from app.api.payment import router as payment_router
 from app.api.ai_assistant import router as ai_router
 
 Base.metadata.create_all(bind=engine)
+_init_db = SessionLocal()
+try:
+    ensure_product_columns(_init_db)
+finally:
+    _init_db.close()
 
 app = FastAPI(
     title="Bhaia API",

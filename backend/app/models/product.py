@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey
 from sqlalchemy.orm import relationship
 
 from app.database.base import Base
@@ -18,5 +18,17 @@ class Product(Base):
     unit = Column(String, nullable=False)
 
     category_id = Column(Integer, ForeignKey("categories.id"))
+
+    description = Column(Text, nullable=True)
+
+    shelf_life = Column(String, nullable=True)
+
+    ingredients = Column(Text, nullable=True)
+
+    storage_instructions = Column(String, nullable=True)
+
+    country_of_origin = Column(String, nullable=True)
+
+    live_synced = Column(Boolean, default=False)
 
     category = relationship("Category")
