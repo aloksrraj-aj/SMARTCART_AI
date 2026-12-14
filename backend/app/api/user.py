@@ -1,4 +1,12 @@
+import os
+import random
+import smtplib
+import time
+from email.mime.text import MIMEText
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.schemas.login import LoginRequest
@@ -18,27 +26,167 @@ from app.utils.auth import get_current_user
 
 router = APIRouter()
 
+# In-memory OTP store: { email: { "otp": "123456", "expires_at": float, "purpose": str } }
+OTP_STORE = {}
+OTP_EXPIRY_SECONDS = 600  # 10 minutes
+
+
+class SendOTPRequest(BaseModel):
+    email: str
+    purpose: Optional[str] = "forgot_password"  # "forgot_password" or "signup"
+
+
+class VerifyOTPRequest(BaseModel):
+    email: str
+    otp: str
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str
+    otp: str
+    new_password: str
+
+
+def send_otp_email(to_email: str, otp: str, purpose: str) -> bool:
+    smtp_email = os.getenv("SMTP_EMAIL")
+    smtp_password = os.getenv("SMTP_APP_PASSWORD")
+
+    if not smtp_email or not smtp_password:
+        return False
+
+    subject = (
+        "SmartCart AI - Password Reset OTP"
+        if purpose == "forgot_password"
+        else "SmartCart AI - Verify Your Email OTP"
+    )
+    body = (
+        f"Hello,\n\n"
+        f"Your SmartCart AI verification code is: {otp}\n\n"
+        f"This OTP is valid for 10 minutes. Please do not share it with anyone.\n\n"
+        f"- SmartCart AI Team"
+    )
+
+    msg = MIMEText(body)
+    msg["Subject"] = subject
+    msg["From"] = smtp_email
+    msg["To"] = to_email
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
+            server.login(smtp_email, smtp_password)
+            server.sendmail(smtp_email, to_email, msg.as_string())
+        return True
+    except Exception as e:
+        print("SMTP Email Error:", e)
+        return False
+
+
+@router.post("/send-otp")
+def send_otp(payload: SendOTPRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    purpose = (payload.purpose or "forgot_password").strip().lower()
+
+    existing_user = db.query(User).filter(User.email == email).first()
+
+    if purpose == "forgot_password" and not existing_user:
+        raise HTTPException(
+            status_code=404,
+            detail="No account found with this email"
+        )
+
+    if purpose == "signup" and existing_user:
+        raise HTTPException(
+            status_code=400,
+            detail="Email already registered"
+        )
+
+    otp = str(random.randint(100000, 999999))
+    OTP_STORE[email] = {
+        "otp": otp,
+        "expires_at": time.time() + OTP_EXPIRY_SECONDS,
+        "purpose": purpose,
+        "verified": False
+    }
+
+    email_sent = send_otp_email(email, otp, purpose)
+
+    if email_sent:
+        return {
+            "message": "OTP sent to your email address",
+            "email_sent": True
+        }
+
+    return {
+        "message": "OTP generated (Demo mode - configure SMTP on Render for real emails)",
+        "email_sent": False,
+        "demo_otp": otp
+    }
+
+
+@router.post("/verify-otp")
+def verify_otp(payload: VerifyOTPRequest):
+    email = payload.email.strip().lower()
+    record = OTP_STORE.get(email)
+
+    if not record:
+        raise HTTPException(status_code=400, detail="No OTP requested for this email")
+
+    if time.time() > record["expires_at"]:
+        OTP_STORE.pop(email, None)
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+
+    if record["otp"] != payload.otp.strip():
+        raise HTTPException(status_code=400, detail="Invalid OTP")
+
+    record["verified"] = True
+    return {"message": "OTP verified successfully"}
+
+
+@router.post("/reset-password")
+def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    record = OTP_STORE.get(email)
+
+    if not record:
+        raise HTTPException(status_code=400, detail="Please request an OTP first")
+
+    if time.time() > record["expires_at"]:
+        OTP_STORE.pop(email, None)
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+
+    if record["otp"] != payload.otp.strip():
+        raise HTTPException(status_code=400, detail="Invalid OTP")
+
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+
+    user.password = hash_password(payload.new_password)
+    db.commit()
+
+    OTP_STORE.pop(email, None)
+
+    return {"message": "Password reset successfully. You can now login."}
+
 
 @router.post("/signup")
 def signup(user: UserCreate, db: Session = Depends(get_db)):
+    email = user.email.strip().lower()
 
-    existing_email = db.query(User).filter(User.email == user.email).first()
-
+    existing_email = db.query(User).filter(User.email == email).first()
     if existing_email:
-        return {
-            "message": "Email already registered"
-        }
+        return {"message": "Email already registered"}
 
     existing_phone = db.query(User).filter(User.phone == user.phone).first()
-
     if existing_phone:
-        return {
-            "message": "Phone number already registered"
-        }
+        return {"message": "Phone number already registered"}
 
     new_user = User(
         full_name=user.full_name,
-        email=user.email,
+        email=email,
         phone=user.phone,
         password=hash_password(user.password)
     )
@@ -47,9 +195,9 @@ def signup(user: UserCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(new_user)
 
-    return {
-        "message": "User registered successfully"
-    }
+    OTP_STORE.pop(email, None)
+
+    return {"message": "User registered successfully"}
 
 
 @router.post("/login")
@@ -57,38 +205,11 @@ def login(
     user: LoginRequest,
     db: Session = Depends(get_db)
 ):
+    email = user.email.strip().lower()
 
-    print("=" * 50)
-    print("Email Received:", repr(user.email))
-    print("Password Received:", repr(user.password))
+    existing_user = db.query(User).filter(User.email == email).first()
 
-    existing_user = db.query(User).filter(
-        User.email == user.email
-    ).first()
-
-    print("User Found:", existing_user)
-
-    if existing_user:
-        print("Database Email:", existing_user.email)
-        print("Stored Hash:", existing_user.password)
-
-        password_match = verify_password(
-            user.password,
-            existing_user.password
-        )
-
-        print("Password Match:", password_match)
-
-    if not existing_user:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password"
-        )
-
-    if not verify_password(
-        user.password,
-        existing_user.password
-    ):
+    if not existing_user or not verify_password(user.password, existing_user.password):
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password"
@@ -125,7 +246,6 @@ def update_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-
     email_exists = (
         db.query(User)
         .filter(
@@ -136,9 +256,7 @@ def update_profile(
     )
 
     if email_exists:
-        return {
-            "message": "Email already exists"
-        }
+        return {"message": "Email already exists"}
 
     phone_exists = (
         db.query(User)
@@ -150,9 +268,7 @@ def update_profile(
     )
 
     if phone_exists:
-        return {
-            "message": "Phone number already exists"
-        }
+        return {"message": "Phone number already exists"}
 
     current_user.full_name = user.full_name
     current_user.email = user.email
@@ -178,21 +294,10 @@ def change_password(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if not verify_password(passwords.old_password, current_user.password):
+        return {"message": "Old password is incorrect"}
 
-    if not verify_password(
-        passwords.old_password,
-        current_user.password
-    ):
-        return {
-            "message": "Old password is incorrect"
-        }
-
-    current_user.password = hash_password(
-        passwords.new_password
-    )
-
+    current_user.password = hash_password(passwords.new_password)
     db.commit()
 
-    return {
-        "message": "Password changed successfully"
-    }
+    return {"message": "Password changed successfully"}
