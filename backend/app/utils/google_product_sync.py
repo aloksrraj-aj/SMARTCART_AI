@@ -19,6 +19,16 @@ from app.models.store import Store
 
 SSL_CTX = ssl.create_default_context()
 
+# Active Gemini API models (Dec 2026+)
+DEFAULT_GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+]
+
+_ACTIVE_GEMINI_MODEL: Optional[str] = None
+
 
 def format_full_product_title(name: str, brand: str = "") -> str:
     n = (name or "").strip()
@@ -64,67 +74,135 @@ def parse_json_block(raw_text: str) -> Optional[dict]:
     return None
 
 
+def _discover_models_for_key(api_key: str) -> List[str]:
+    """Queries Google's /v1beta/models endpoint to auto-discover active generateContent models for this API key."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
+    discovered = []
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            for m in data.get("models") or []:
+                methods = m.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                raw_name = (m.get("name") or "").replace("models/", "").strip()
+                low = raw_name.lower()
+                if any(skip in low for skip in ["embedding", "imagen", "veo", "tts", "live", "robotics", "lyria", "banana", "audio"]):
+                    continue
+                if raw_name:
+                    discovered.append(raw_name)
+    except Exception as e:
+        print("Model list discovery error:", e)
+
+    # Prefer fast general-purpose Flash / Hydrogen models first
+    discovered.sort(
+        key=lambda name: (
+            0 if "flash-lite" in name else
+            1 if "hydrogen" in name else
+            2 if "flash" in name else 3
+        )
+    )
+    return discovered[:5]
+
+
 def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int = 18) -> Tuple[Optional[dict], List[str], Optional[str]]:
     """
-    Calls Gemini 2.5 Flash directly.
-    Returns (parsed_json, grounded_urls, error_message).
+    Calls active Gemini models (gemini-3.5-flash-lite / gemini-4-hydrogen) with Google Search Grounding
+    and automatic model discovery fallback.
     """
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    global _ACTIVE_GEMINI_MODEL
+
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
     if not api_key:
         return None, [], "GEMINI_API_KEY is not set on Render Environment Variables."
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    env_model = (os.getenv("GEMINI_MODEL") or "").strip()
+    candidate_models = []
+    for m in ([env_model, _ACTIVE_GEMINI_MODEL] + DEFAULT_GEMINI_MODELS):
+        if m and m not in candidate_models:
+            candidate_models.append(m)
 
-    attempts = [True, False] if use_google_search else [False]
     last_error = None
+    saw_404 = False
 
-    for with_search in attempts:
-        body = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.15}
-        }
-        if with_search:
-            body["tools"] = [{"google_search": {}}]
-        else:
-            body["generationConfig"]["responseMimeType"] = "application/json"
+    def try_model_list(models_to_try: List[str]) -> Optional[Tuple[dict, List[str]]]:
+        nonlocal last_error, saw_404
+        global _ACTIVE_GEMINI_MODEL
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
+        for model_name in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+            search_modes = [True, False] if use_google_search else [False]
 
-        try:
-            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                candidates = data.get("candidates") or []
-                if not candidates:
-                    last_error = "Gemini returned empty candidates."
-                    continue
+            for with_search in search_modes:
+                body = {
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.15}
+                }
+                if with_search:
+                    body["tools"] = [{"google_search": {}}]
+                else:
+                    body["generationConfig"]["responseMimeType"] = "application/json"
 
-                cand = candidates[0]
-                parts = cand.get("content", {}).get("parts", [])
-                raw_text = "".join(p.get("text", "") for p in parts)
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
 
-                grounded_urls = []
-                chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
-                for ch in chunks:
-                    uri = ch.get("web", {}).get("uri")
-                    if uri and uri.startswith("http"):
-                        grounded_urls.append(uri)
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        candidates = data.get("candidates") or []
+                        if not candidates:
+                            last_error = f"{model_name} returned empty candidates."
+                            continue
 
-                parsed = parse_json_block(raw_text)
-                if parsed is not None:
-                    return parsed, grounded_urls, None
-                last_error = "Gemini response could not be parsed as JSON."
-        except urllib.error.HTTPError as e:
-            err_detail = e.read().decode("utf-8", errors="ignore")
-            print(f"Gemini HTTP {e.code} (search={with_search}):", err_detail[:300])
-            last_error = f"Gemini API HTTP {e.code}"
-        except Exception as e:
-            print(f"Gemini error (search={with_search}):", e)
-            last_error = str(e)
+                        cand = candidates[0]
+                        parts = cand.get("content", {}).get("parts", [])
+                        raw_text = "".join(p.get("text", "") for p in parts)
+
+                        grounded_urls = []
+                        chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+                        for ch in chunks:
+                            uri = ch.get("web", {}).get("uri")
+                            if uri and uri.startswith("http"):
+                                grounded_urls.append(uri)
+
+                        parsed = parse_json_block(raw_text)
+                        if parsed is not None:
+                            _ACTIVE_GEMINI_MODEL = model_name
+                            return parsed, grounded_urls
+                        last_error = f"{model_name} response could not be parsed as JSON."
+                except urllib.error.HTTPError as e:
+                    err_raw = e.read().decode("utf-8", errors="ignore")
+                    err_msg = ""
+                    try:
+                        err_msg = json.loads(err_raw).get("error", {}).get("message", "")
+                    except Exception:
+                        err_msg = err_raw[:180]
+                    print(f"Gemini HTTP {e.code} on {model_name} (search={with_search}): {err_msg}")
+                    last_error = f"HTTP {e.code}: {err_msg}" if err_msg else f"Gemini API HTTP {e.code}"
+                    if e.code == 404:
+                        saw_404 = True
+                        break  # Try next model immediately
+                except Exception as e:
+                    print(f"Gemini error on {model_name} (search={with_search}):", e)
+                    last_error = str(e)
+        return None
+
+    res = try_model_list(candidate_models)
+    if res:
+        return res[0], res[1], None
+
+    # If hardcoded model names returned 404, query /v1beta/models to find available models on this key
+    if saw_404:
+        discovered = [m for m in _discover_models_for_key(api_key) if m not in candidate_models]
+        if discovered:
+            res2 = try_model_list(discovered)
+            if res2:
+                return res2[0], res2[1], None
 
     return None, [], last_error
 
@@ -197,7 +275,7 @@ def fetch_strict_openfoodfacts_image(name: str, brand: str = "") -> Optional[str
 
 
 def fetch_duckduckgo_image(search_query: str) -> Optional[str]:
-    """Fetches real product image via DuckDuckGo Image JSON API (unblocked on cloud servers)."""
+    """Fetches real product image via DuckDuckGo Image JSON API."""
     if not search_query:
         return None
     try:
@@ -376,7 +454,6 @@ def save_gemini_product_to_db(
         if unit:
             product.unit = unit
 
-    # Always resolve a real photo if missing or if forced update
     resolved_img = resolve_best_product_image(
         name=product.name,
         brand=product.brand,
@@ -427,7 +504,7 @@ def save_gemini_product_to_db(
 
 
 def sync_single_product_live(db: Session, product: Product, force: bool = False) -> Product:
-    """Uses Gemini 2.5 Flash + Google Search to fetch a product's actual Indian prices, photo, and specs."""
+    """Uses Gemini + Google Search to fetch a product's actual Indian prices, photo, and specs."""
     ensure_product_columns(db)
 
     if product.live_synced and not force and product.description and product.shelf_life and product.image:
@@ -464,7 +541,7 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
 
 
 def discover_products_from_google(db: Session, query_text: str) -> List[Product]:
-    """Uses Gemini 2.5 Flash + Google Search to understand a search query and save real Indian retail products."""
+    """Uses Gemini + Google Search to understand a search query and save real Indian retail products."""
     ensure_product_columns(db)
     q = (query_text or "").strip()
     if not q:
