@@ -1,8 +1,9 @@
+import json
 import os
 import random
-import smtplib
 import time
-from email.mime.text import MIMEText
+import urllib.error
+import urllib.request
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -48,10 +49,11 @@ class ResetPasswordRequest(BaseModel):
 
 
 def send_otp_email(to_email: str, otp: str, purpose: str) -> bool:
-    smtp_email = os.getenv("SMTP_EMAIL")
-    smtp_password = os.getenv("SMTP_APP_PASSWORD")
+    api_key = os.getenv("BREVO_API_KEY")
+    sender_email = os.getenv("BREVO_SENDER_EMAIL")
 
-    if not smtp_email or not smtp_password:
+    if not api_key or not sender_email:
+        print("Brevo Config Missing: BREVO_API_KEY or BREVO_SENDER_EMAIL not set")
         return False
 
     subject = (
@@ -66,18 +68,37 @@ def send_otp_email(to_email: str, otp: str, purpose: str) -> bool:
         f"- SmartCart AI Team"
     )
 
-    msg = MIMEText(body)
-    msg["Subject"] = subject
-    msg["From"] = smtp_email
-    msg["To"] = to_email
+    payload = {
+        "sender": {
+            "name": "SmartCart AI",
+            "email": sender_email
+        },
+        "to": [
+            {"email": to_email}
+        ],
+        "subject": subject,
+        "textContent": body
+    }
+
+    req = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "accept": "application/json",
+            "api-key": api_key,
+            "content-type": "application/json"
+        },
+        method="POST"
+    )
 
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
-            server.login(smtp_email, smtp_password)
-            server.sendmail(smtp_email, to_email, msg.as_string())
-        return True
+        with urllib.request.urlopen(req, timeout=10) as response:
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError as e:
+        print("Brevo HTTP Error:", e.code, e.read().decode("utf-8", errors="ignore"))
+        return False
     except Exception as e:
-        print("SMTP Email Error:", e)
+        print("Brevo Email Error:", e)
         return False
 
 
@@ -117,7 +138,7 @@ def send_otp(payload: SendOTPRequest, db: Session = Depends(get_db)):
         }
 
     return {
-        "message": "OTP generated (Demo mode - configure SMTP on Render for real emails)",
+        "message": "OTP generated (Demo mode - check Brevo keys on Render)",
         "email_sent": False,
         "demo_otp": otp
     }
