@@ -12,40 +12,70 @@ router = APIRouter(
 )
 
 TIER_1_CITIES = {
-    "delhi", "new delhi", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad",
-    "mumbai", "thane", "navi mumbai", "bengaluru", "bangalore", "hyderabad",
-    "pune", "chennai", "kolkata", "ahmedabad"
+    "delhi", "noida", "gautam buddha nagar", "gurgaon", "gurugram",
+    "faridabad", "ghaziabad", "mumbai", "thane", "navi mumbai",
+    "bengaluru", "bangalore", "hyderabad", "pune", "chennai",
+    "kolkata", "ahmedabad"
 }
 
 TIER_2_CITIES = {
     "meerut", "patna", "lucknow", "jaipur", "indore", "bhopal", "surat",
-    "kanpur", "agra", "varanasi", "nagpur", "chandigarh", "mohali", "dehradun",
-    "ranchi", "bhubaneswar", "coimbatore", "kochi", "vadodara", "ludhiana"
+    "kanpur", "agra", "varanasi", "nagpur", "chandigarh", "mohali",
+    "dehradun", "ranchi", "bhubaneswar", "coimbatore", "kochi",
+    "vadodara", "ludhiana", "amritsar", "visakhapatnam", "guwahati",
+    "jodhpur", "udaipur", "mysuru", "mysore"
+}
+
+TIER_3_CITIES = {
+    "sitamarhi", "muzaffarpur", "darbhanga", "gaya", "bhagalpur",
+    "purnia", "saharsa", "gorakhpur", "aligarh", "bareilly",
+    "moradabad", "saharanpur", "jhansi", "mathura", "prayagraj",
+    "allahabad", "firozabad", "hapur", "bulandshahr", "rohtak",
+    "panipat", "karnal", "hisar", "kota", "ajmer", "bikaner",
+    "jalandhar", "patiala", "jammu", "siliguri", "durgapur",
+    "asansol", "jamshedpur", "dhanbad", "bilaspur", "raipur",
+    "gwalior", "jabalpur", "ujjain", "nashik", "aurangabad",
+    "solapur", "kolhapur"
 }
 
 
-def is_store_available_in_location(store_name: str, city: str | None) -> bool:
+def get_city_tier(city: str | None) -> int:
     if not city:
-        return True
+        return 0  # No location filter
 
     city_lower = city.strip().lower()
+
+    if any(t1 in city_lower for t1 in TIER_1_CITIES):
+        return 1
+    if any(t2 in city_lower for t2 in TIER_2_CITIES):
+        return 2
+    if any(t3 in city_lower for t3 in TIER_3_CITIES):
+        return 3
+    return 4
+
+
+def is_store_available_in_location(store_name: str, city: str | None) -> bool:
+    tier = get_city_tier(city)
+    if tier == 0:
+        return True
+
     name = store_name.strip().lower()
 
-    # Nationwide stores available almost everywhere
-    if any(k in name for k in ["jiomart", "amazon", "flipkart"]):
-        return True
-
     # Tier 1: All stores available
-    if any(t1 in city_lower for t1 in TIER_1_CITIES):
+    if tier == 1:
         return True
 
-    # Tier 2: Blinkit, BigBasket, DMart available (Zepto/Swiggy limited)
-    if any(t2 in city_lower for t2 in TIER_2_CITIES):
-        if any(k in name for k in ["blinkit", "bigbasket", "dmart"]):
-            return True
-        return False
+    # Tier 2: All except Amazon, Flipkart, Swiggy Instamart, and DMart
+    if tier == 2:
+        excluded = ["amazon", "flipkart", "swiggy", "instamart", "dmart"]
+        return not any(k in name for k in excluded)
 
-    # Tier 3 / Smaller towns: Only nationwide stores (already handled above)
+    # Tier 3: Only Zepto, Blinkit, and JioMart
+    if tier == 3:
+        allowed = ["zepto", "blinkit", "jiomart"]
+        return any(k in name for k in allowed)
+
+    # Tier 4 and lower: None available
     return False
 
 
@@ -55,6 +85,7 @@ def compare_cart(
     db: Session = Depends(get_db)
 ):
     stores = db.query(Store).all()
+    tier = get_city_tier(cart.city)
 
     result = []
     unavailable_stores = []
@@ -94,6 +125,7 @@ def compare_cart(
 
     return {
         "location": cart.city or "All Locations",
+        "city_tier": f"Tier {tier}" if tier > 0 else "All",
         "pincode": cart.pincode,
         "recommended_store": result[0] if result else None,
         "all_stores": result,

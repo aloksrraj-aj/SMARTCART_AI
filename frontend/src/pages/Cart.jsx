@@ -12,6 +12,7 @@ function Cart() {
     const [cart, setCart] = useState([]);
     const [comparison, setComparison] = useState([]);
     const [unavailableStores, setUnavailableStores] = useState([]);
+    const [hasCompared, setHasCompared] = useState(false);
     const [loadingStore, setLoadingStore] = useState(null);
 
     const [pincode, setPincode] = useState("");
@@ -56,6 +57,7 @@ function Cart() {
                 localStorage.setItem("userLocation", JSON.stringify(loc));
                 setComparison([]);
                 setUnavailableStores([]);
+                setHasCompared(false);
                 toast.success(`Location set to ${loc.city} (${cleanPin})`);
             } else {
                 toast.error("Invalid pincode. Please check and try again.");
@@ -74,6 +76,7 @@ function Cart() {
         setPincode("");
         setComparison([]);
         setUnavailableStores([]);
+        setHasCompared(false);
         toast.success("Location filter cleared");
     };
 
@@ -83,6 +86,7 @@ function Cart() {
         setCart(updatedCart);
         setComparison([]);
         setUnavailableStores([]);
+        setHasCompared(false);
         toast.success("Product removed");
     };
 
@@ -101,6 +105,7 @@ function Cart() {
 
             setComparison(response.data.all_stores || []);
             setUnavailableStores(response.data.unavailable_stores || []);
+            setHasCompared(true);
             toast.success("Comparison completed");
         } catch (error) {
             console.log(error);
@@ -128,6 +133,7 @@ function Cart() {
             setCart([]);
             setComparison([]);
             setUnavailableStores([]);
+            setHasCompared(false);
 
             navigate("/payment", {
                 state: {
@@ -472,6 +478,28 @@ function Cart() {
                                 {unavailableStores.join(", ")}
                             </div>
                         )}
+                    </div>
+                )}
+
+                {hasCompared && comparison.length === 0 && (
+                    <div
+                        style={{
+                            marginTop: "35px",
+                            padding: "24px",
+                            background: "#FEF2F2",
+                            border: "1px solid #FECACA",
+                            borderRadius: "16px",
+                            textAlign: "center",
+                            color: "#991B1B",
+                        }}
+                    >
+                        <h3 style={{ margin: "0 0 8px 0" }}>
+                            🚫 No Quick-Commerce Stores Available
+                        </h3>
+                        <p style={{ margin: 0, fontSize: "15px" }}>
+                            Quick-commerce delivery is not available in{" "}
+                            <strong>{locationInfo?.city || "this location"}</strong> yet.
+                        </p>
                     </div>
                 )}
             </div>
