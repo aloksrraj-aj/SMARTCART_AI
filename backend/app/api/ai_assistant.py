@@ -11,12 +11,13 @@ from app.models.product import Product
 from app.models.product_price import ProductPrice
 from app.models.store import Store
 from app.utils.google_product_sync import (
+    batch_sync_products_live,
     call_gemini_json,
     cleanup_junk_products_with_gemini,
     discover_products_from_google,
     ensure_product_columns,
+    resolve_images_in_parallel,
     save_gemini_product_to_db,
-    sync_single_product_live,
 )
 
 router = APIRouter(
@@ -36,15 +37,14 @@ class DiscoverRequest(BaseModel):
 
 class RefreshProductsRequest(BaseModel):
     product_ids: Optional[List[int]] = None
-    batch_limit: Optional[int] = 6
+    batch_limit: Optional[int] = 8
     force: Optional[bool] = False
 
 
 @router.get("/status")
 def check_gemini_status():
-    """Diagnostic endpoint to verify GEMINI_API_KEY is active and working on Render."""
     parsed, _, err = call_gemini_json(
-        'Reply strictly with JSON: {"status": "connected", "model": "gemini-2.5-flash"}',
+        'Reply strictly with JSON: {"status": "connected"}',
         use_google_search=False,
         timeout=10
     )
@@ -55,9 +55,7 @@ def check_gemini_status():
 
 @router.post("/cleanup-and-resync")
 def cleanup_and_resync(db: Session = Depends(get_db)):
-    """Removes any junk sentence-products via Gemini and marks stale products for live price/photo resync."""
     cleanup_res = cleanup_junk_products_with_gemini(db)
-    # Mark all products unsynced so they re-fetch real Gemini prices and photos cleanly
     db.query(Product).update({Product.live_synced: False})
     db.commit()
     return {
@@ -69,28 +67,25 @@ def cleanup_and_resync(db: Session = Depends(get_db)):
 
 @router.post("/refresh-products-live")
 def refresh_products_live(payload: RefreshProductsRequest, db: Session = Depends(get_db)):
+    """Fast batch sync: updates up to 10 products in ONE single Gemini API call."""
     ensure_product_columns(db)
-    synced_count = 0
 
     if payload.product_ids:
-        products = db.query(Product).filter(Product.id.in_(payload.product_ids)).all()
-        for p in products:
-            if payload.force or not p.live_synced or not p.image or not p.description:
-                sync_single_product_live(db, p, force=bool(payload.force))
-                synced_count += 1
+        query = db.query(Product).filter(Product.id.in_(payload.product_ids))
+        if not payload.force:
+            query = query.filter((Product.live_synced == False) | (Product.live_synced == None))
+        targets = query.all()
     else:
-        limit = max(1, min(payload.batch_limit or 6, 12))
-        unsynced = (
+        limit = max(1, min(payload.batch_limit or 8, 10))
+        targets = (
             db.query(Product)
             .filter((Product.live_synced == False) | (Product.live_synced == None))
             .order_by(Product.id)
             .limit(limit)
             .all()
         )
-        for p in unsynced:
-            sync_single_product_live(db, p, force=False)
-            synced_count += 1
 
+    synced_count = batch_sync_products_live(db, targets)
     return {"status": "ok", "synced_count": synced_count}
 
 
@@ -162,9 +157,9 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
         }
 
     categories = {c.id: c.name for c in db.query(Category).all()}
-    store_map = {s.id: s.name for s in db.query(Store).all()}
+    stores = db.query(Store).all()
+    store_map = {s.id: s.name for s in stores}
 
-    # Provide existing catalog names so Gemini can match existing products or introduce real new ones
     existing_catalog = [
         {"name": p.name, "brand": p.brand, "unit": p.unit}
         for p in db.query(Product).limit(60).all()
@@ -173,17 +168,17 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
     ai_prompt = (
         "You are SmartCart AI, an intelligent Indian Grocery, Puja, Household & Recipe Shopping Assistant.\n"
         f"User Query: '{prompt_raw}'\n"
-        f"Existing Store Catalog Reference (reuse exact names if they fit, otherwise suggest real Indian retail products): {json.dumps(existing_catalog)}\n\n"
+        f"Existing Store Catalog Reference (prefer reusing exact names when they fit, otherwise suggest real Indian retail products): {json.dumps(existing_catalog)}\n\n"
         "Your Task:\n"
         "1. Understand the user's intent completely in Hindi, Hinglish, or English (recipes, servings, puja samagri, home cleaning, party snacks, personal care, budget limits in ₹).\n"
-        "2. Use Google Search to pick 4 to 6 REAL, specific Indian retail products (with authentic brands like Mangaldeep, Cycle, Amul, Fortune, Tata, Lizol, Harpic, Britannia) and their ACTUAL current selling prices in INR (₹) across Indian stores (Blinkit, Zepto, Swiggy Instamart, BigBasket, JioMart, DMart, Amazon, Flipkart).\n"
-        "3. Strictly respect any budget limit mentioned by the user (sum of base_price * quantity <= budget).\n"
-        "4. Never output the user's raw sentence or Hindi verbs as a product name.\n"
-        "5. Provide accurate, category-specific metadata for each item (shelf_life, ingredients/composition, storage_instructions, about, is_packaged_food, image_search_query, wikimedia_query).\n\n"
-        "Respond ONLY with valid JSON in this exact structure:\n"
+        "2. Select 4 to 6 REAL, specific Indian retail products (with authentic brands like Mangaldeep, Cycle, Amul, Fortune, Tata, Lizol, Harpic, Britannia) and their ACTUAL current selling prices in INR (₹) across Indian stores.\n"
+        "3. Strictly respect any budget limit mentioned by the user.\n"
+        "4. Never output raw user sentences or Hindi verbs as product names.\n"
+        "5. Provide accurate, category-specific metadata (about, shelf_life, ingredients, storage_instructions, country_of_origin, is_packaged_food).\n\n"
+        "Respond ONLY with valid JSON:\n"
         "{\n"
         '  "title": "Clear Basket Title",\n'
-        '  "summary": "Helpful 1-line Hinglish explanation of the selected basket",\n'
+        '  "summary": "Helpful 1-line Hinglish explanation",\n'
         '  "budget": null,\n'
         '  "servings": 2,\n'
         '  "items": [\n'
@@ -196,8 +191,6 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
         '      "store_prices": {"blinkit": 56, "zepto": 58, "instamart": 56, "bigbasket": 54, "jiomart": 53, "dmart": 52, "amazon": 55, "flipkart": 55},\n'
         '      "quantity": 1,\n'
         '      "is_packaged_food": false,\n'
-        '      "image_search_query": "Mangaldeep Puja Agarbatti incense sticks box India",\n'
-        '      "wikimedia_query": "Incense sticks",\n'
         '      "about": "Fragrant incense sticks crafted for daily prayers and festive rituals.",\n'
         '      "shelf_life": "Best before 24 months from date of manufacture",\n'
         '      "ingredients": "Natural aromatic herbs, bamboo sticks and essential oils",\n'
@@ -208,12 +201,12 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
         "}"
     )
 
-    ai_plan, grounded_urls, err = call_gemini_json(ai_prompt, use_google_search=True, timeout=20)
+    ai_plan, grounded_urls, err = call_gemini_json(ai_prompt, use_google_search=True, timeout=18)
 
     if err or not ai_plan or not isinstance(ai_plan.get("items"), list):
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini AI could not process the request ({err or 'Invalid AI response'}). Check GEMINI_API_KEY on Render."
+            detail=f"Gemini AI could not process the request ({err or 'Invalid AI response'})."
         )
 
     title = ai_plan.get("title") or "SmartCart AI Basket"
@@ -221,15 +214,26 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
     budget = ai_plan.get("budget")
     servings = ai_plan.get("servings") or 2
 
+    valid_entries = [
+        e for e in ai_plan["items"]
+        if e.get("name") and float(e.get("base_price") or 0) > 0
+    ]
+
+    # Fetch verified images for all items in parallel (max ~3s total)
+    img_map = resolve_images_in_parallel(valid_entries, grounded_urls=grounded_urls)
+
     selected_entries = []
     running_total = 0.0
 
-    for entry in ai_plan["items"]:
-        if not entry.get("name") or float(entry.get("base_price") or 0) <= 0:
-            continue
-
+    for entry in valid_entries:
         qty = max(1, int(entry.get("quantity", 1)))
-        prod = save_gemini_product_to_db(db, entry, grounded_urls=grounded_urls)
+        key = str(entry["name"]).strip().lower()
+        prod = save_gemini_product_to_db(
+            db,
+            entry,
+            resolved_image=img_map.get(key),
+            stores_cache=stores
+        )
         if not prod:
             continue
 
@@ -279,7 +283,6 @@ def smart_grocery_assistant(payload: AssistantRequest, db: Session = Depends(get
         cheapest_store["savings"] = savings
 
     total_estimated = round(sum(i["min_price"] * i["quantity"] for i in selected_entries), 2)
-
     return {
         "title": title,
         "summary": summary,

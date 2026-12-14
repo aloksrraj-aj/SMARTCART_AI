@@ -7,7 +7,8 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -27,6 +28,7 @@ DEFAULT_GEMINI_MODELS = [
 ]
 
 _ACTIVE_GEMINI_MODEL: Optional[str] = None
+_SCHEMA_READY: bool = False
 
 JUNK_PRODUCT_PHRASES = {
     "puja lena",
@@ -35,6 +37,26 @@ JUNK_PRODUCT_PHRASES = {
     "paneer banana",
     "saman lena",
 }
+
+BAD_IMAGE_PATTERNS = (
+    ".gif",
+    "wikimedia.org",
+    "wikipedia.org",
+    "favicon",
+    "logo",
+    "sprite",
+    "avatar",
+    "placeholder",
+    "icon",
+    "banner",
+)
+
+
+def is_valid_image_url(url: Optional[str]) -> bool:
+    if not url or not isinstance(url, str) or not url.startswith("http"):
+        return False
+    low = url.lower()
+    return not any(bad in low for bad in BAD_IMAGE_PATTERNS)
 
 
 def format_full_product_title(name: str, brand: str = "") -> str:
@@ -46,7 +68,7 @@ def format_full_product_title(name: str, brand: str = "") -> str:
 
 
 def auto_clean_stale_records(db: Session):
-    """Deletes leftover sentence-products and clears old broken Wikimedia images so real packshots load."""
+    """Runs once on startup: removes junk sentence-products and wipes bad Wikipedia/GIF image URLs."""
     try:
         all_prods = db.query(Product).all()
         changed = False
@@ -58,9 +80,8 @@ def auto_clean_stale_records(db: Session):
                 changed = True
                 continue
 
-            if p.image and "wikimedia.org" in p.image:
+            if p.image and not is_valid_image_url(p.image):
                 p.image = None
-                p.live_synced = False
                 changed = True
 
         if changed:
@@ -70,6 +91,11 @@ def auto_clean_stale_records(db: Session):
 
 
 def ensure_product_columns(db: Session):
+    """Runs only ONCE per server process so API endpoints stay fast."""
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
+
     alter_statements = [
         "ALTER TABLE products ADD COLUMN IF NOT EXISTS description TEXT",
         "ALTER TABLE products ADD COLUMN IF NOT EXISTS shelf_life VARCHAR(255)",
@@ -87,7 +113,9 @@ def ensure_product_columns(db: Session):
         db.commit()
     except Exception:
         db.rollback()
+
     auto_clean_stale_records(db)
+    _SCHEMA_READY = True
 
 
 def parse_json_block(raw_text: str) -> Optional[dict]:
@@ -111,7 +139,7 @@ def _discover_models_for_key(api_key: str) -> List[str]:
     req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
     discovered = []
     try:
-        with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
+        with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             for m in data.get("models") or []:
                 methods = m.get("supportedGenerationMethods") or []
@@ -136,7 +164,7 @@ def _discover_models_for_key(api_key: str) -> List[str]:
     return discovered[:5]
 
 
-def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int = 18) -> Tuple[Optional[dict], List[str], Optional[str]]:
+def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int = 15) -> Tuple[Optional[dict], List[str], Optional[str]]:
     global _ACTIVE_GEMINI_MODEL
 
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
@@ -231,145 +259,121 @@ def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int =
 
 
 def fetch_strict_openfoodfacts_image(name: str, brand: str = "") -> Optional[str]:
-    """Fetches packaged product photo from OpenFoodFacts India & World."""
+    """Fast, strict OpenFoodFacts India lookup (3s timeout, blocks GIFs and mismatches)."""
     full_title = format_full_product_title(name, brand)
     query = urllib.parse.quote_plus(full_title)
-    for host in ("in.openfoodfacts.org", "world.openfoodfacts.org"):
-        url = f"https://{host}/cgi/search.pl?search_terms={query}&search_simple=1&action=process&json=1&page_size=6"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "SmartCartAI/2.1 (Indian Grocery Comparison)"}
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                products = data.get("products") or []
-                exp_tokens = [w for w in re.findall(r"[a-zA-Z]+", name.lower()) if len(w) > 2]
-                brand_low = (brand or "").strip().lower()
+    url = f"https://in.openfoodfacts.org/cgi/search.pl?search_terms={query}&search_simple=1&action=process&json=1&page_size=4"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "SmartCartAI/2.2 (Indian Grocery Comparison)"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3, context=SSL_CTX) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            products = data.get("products") or []
+            exp_tokens = [w for w in re.findall(r"[a-zA-Z]+", name.lower()) if len(w) > 2]
+            brand_low = (brand or "").strip().lower()
 
-                for p in products:
-                    off_name = (p.get("product_name_en") or p.get("product_name") or "").lower()
-                    off_brands = (p.get("brands") or "").lower()
-                    img = p.get("image_front_url") or p.get("image_front_small_url") or p.get("image_url") or ""
-                    if not img.startswith("http") or not off_name:
+            for p in products:
+                off_name = (p.get("product_name_en") or p.get("product_name") or "").lower()
+                off_brands = (p.get("brands") or "").lower()
+                img = p.get("image_front_url") or p.get("image_front_small_url") or ""
+                if not is_valid_image_url(img) or not off_name:
+                    continue
+
+                if brand_low and brand_low not in {"fresh", "generic", "fresho"}:
+                    if brand_low not in off_brands and brand_low not in off_name:
                         continue
 
-                    if brand_low and brand_low not in {"fresh", "generic", "fresho"}:
-                        if brand_low not in off_brands and brand_low not in off_name:
-                            continue
-
-                    if exp_tokens and all(tok in off_name for tok in exp_tokens):
-                        return img
-        except Exception:
-            continue
-    return None
-
-
-def fetch_google_packshot_thumbnail(search_query: str) -> Optional[str]:
-    """Extracts direct encrypted-tbn0 product packshot thumbnails from Google Images basic HTML."""
-    if not search_query:
-        return None
-    q_enc = urllib.parse.quote_plus(f"{search_query} product pack India")
-    url = f"https://www.google.com/search?q={q_enc}&tbm=isch&gbv=1"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G973F) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
-        }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=7, context=SSL_CTX) as resp:
-            page = resp.read().decode("utf-8", errors="ignore")
-            thumbs = re.findall(r'https://encrypted-tbn0\.gstatic\.com/images\?q=tbn:[^"\'&\s<>]+', page)
-            if thumbs:
-                return html.unescape(thumbs[0])
+                if exp_tokens and all(tok in off_name for tok in exp_tokens):
+                    return img
     except Exception:
         pass
     return None
 
 
-def fetch_bing_packshot_thumbnail(search_query: str) -> Optional[str]:
-    """Extracts direct Bing CDN product packshot thumbnail (tse1-4.mm.bing.net)."""
-    if not search_query:
+def fetch_og_image_from_single_url(target_url: str, expected_tokens: List[str]) -> Optional[str]:
+    """Extracts a verified og:image from a grounded Indian store URL within 2.5 seconds."""
+    if not target_url or not target_url.startswith("http"):
         return None
-    q_enc = urllib.parse.quote_plus(f"{search_query} India buy online")
-    url = f"https://www.bing.com/images/async?q={q_enc}&first=1&count=5&adlt=moderate"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
-        }
-    )
     try:
-        with urllib.request.urlopen(req, timeout=7, context=SSL_CTX) as resp:
-            page = resp.read().decode("utf-8", errors="ignore")
-            tse = re.findall(r'https://tse\d+\.mm\.bing\.net/th\?id=OIP\.[^"\'&\s<>]+', page)
-            if tse:
-                return html.unescape(tse[0])
+        req = urllib.request.Request(
+            target_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=2.5, context=SSL_CTX) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            if "text/html" not in ctype:
+                return None
+            chunk = resp.read(45000).decode("utf-8", errors="ignore")
+            low_chunk = chunk.lower()
+            # Ensure the page actually talks about this product before taking its image
+            if expected_tokens and not any(tok in low_chunk for tok in expected_tokens):
+                return None
+
+            og_match = re.search(
+                r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\'](https://[^"\']+)["\']',
+                chunk,
+                re.IGNORECASE
+            ) or re.search(
+                r'<meta[^>]+content=["\'](https://[^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+                chunk,
+                re.IGNORECASE
+            )
+            if og_match:
+                img_url = html.unescape(og_match.group(1)).strip()
+                if is_valid_image_url(img_url):
+                    return img_url
     except Exception:
         pass
     return None
 
 
-def fetch_wikipedia_article_photo(topic_query: str) -> Optional[str]:
-    """Fetches the main Wikipedia article thumbnail (great for fresh produce like Onion, Tomato, Potato)."""
-    if not topic_query:
-        return None
-    q_enc = urllib.parse.quote_plus(topic_query)
-    url = (
-        f"https://en.wikipedia.org/w/api.php?action=query&generator=search"
-        f"&gsrsearch={q_enc}&gsrlimit=1&prop=pageimages&piprop=thumbnail&pithumbsize=400&format=json"
-    )
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "SmartCartAI/2.1 (contact@smartcart.app)"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            pages = data.get("query", {}).get("pages", {})
-            for page in pages.values():
-                thumb = page.get("thumbnail", {}).get("source")
-                if thumb and thumb.startswith("http"):
-                    return thumb
-    except Exception:
-        pass
-    return None
-
-
-def resolve_best_product_image(
+def resolve_verified_product_image(
     name: str,
     brand: str,
-    unit: str,
     is_packaged_food: bool = True,
-    image_search_query: str = "",
-    wikimedia_query: str = "",
     grounded_urls: Optional[List[str]] = None
 ) -> Optional[str]:
-    """Resolves clean retail product packshots (never random Commons statues or newspapers)."""
-    full_title = format_full_product_title(name, brand)
-    pack_query = image_search_query.strip() or f"{full_title} {unit}".strip()
-
+    """
+    Fast, strict image resolver (never uses Wikipedia/Wikimedia or GIFs).
+    Returns None cleanly if no verified product packshot is found so UI shows a crisp branded badge.
+    """
     if is_packaged_food:
         off_img = fetch_strict_openfoodfacts_image(name, brand)
         if off_img:
             return off_img
 
-    g_thumb = fetch_google_packshot_thumbnail(pack_query)
-    if g_thumb:
-        return g_thumb
-
-    b_thumb = fetch_bing_packshot_thumbnail(pack_query)
-    if b_thumb:
-        return b_thumb
-
-    # Use Wikipedia article main photo ONLY for raw whole produce / fresh ingredients
-    if not is_packaged_food and wikimedia_query:
-        wp_img = fetch_wikipedia_article_photo(wikimedia_query)
-        if wp_img:
-            return wp_img
+    if grounded_urls:
+        tokens = [w for w in re.findall(r"[a-zA-Z]+", f"{brand} {name}".lower()) if len(w) > 3]
+        for u in grounded_urls[:2]:
+            og_img = fetch_og_image_from_single_url(u, tokens)
+            if og_img:
+                return og_img
 
     return None
+
+
+def resolve_images_in_parallel(items: List[dict], grounded_urls: Optional[List[str]] = None) -> Dict[str, Optional[str]]:
+    """Resolves verified images for multiple items concurrently in ~3 seconds total."""
+    results: Dict[str, Optional[str]] = {}
+    if not items:
+        return results
+
+    def _worker(item: dict) -> Tuple[str, Optional[str]]:
+        name = str(item.get("name") or "").strip()
+        brand = str(item.get("brand") or "").strip()
+        is_pkg = bool(item.get("is_packaged_food", True))
+        img = resolve_verified_product_image(name, brand, is_packaged_food=is_pkg, grounded_urls=grounded_urls)
+        return name.lower(), img
+
+    with ThreadPoolExecutor(max_workers=min(5, len(items))) as pool:
+        for key, img_url in pool.map(_worker, items):
+            results[key] = img_url
+
+    return results
 
 
 def match_store_price(store_name: str, store_prices_map: dict, base_price: float) -> float:
@@ -419,8 +423,9 @@ def get_or_create_category_id(db: Session, category_name: str) -> int:
 def save_gemini_product_to_db(
     db: Session,
     item_data: dict,
-    grounded_urls: Optional[List[str]] = None,
-    existing_product: Optional[Product] = None
+    resolved_image: Optional[str] = None,
+    existing_product: Optional[Product] = None,
+    stores_cache: Optional[List[Store]] = None,
 ) -> Optional[Product]:
     ensure_product_columns(db)
     name = str(item_data.get("name") or "").strip()
@@ -432,9 +437,6 @@ def save_gemini_product_to_db(
     category_name = str(item_data.get("category") or "Groceries").strip()
     base_price = float(item_data.get("base_price") or 0)
     store_prices_map = item_data.get("store_prices") or {}
-    is_packaged_food = bool(item_data.get("is_packaged_food", True))
-    image_search_query = str(item_data.get("image_search_query") or "").strip()
-    wikimedia_query = str(item_data.get("wikimedia_query") or "").strip()
 
     product = existing_product or db.query(Product).filter(Product.name.ilike(name)).first()
     if not product:
@@ -454,17 +456,10 @@ def save_gemini_product_to_db(
         if unit:
             product.unit = unit
 
-    resolved_img = resolve_best_product_image(
-        name=product.name,
-        brand=product.brand,
-        unit=product.unit,
-        is_packaged_food=is_packaged_food,
-        image_search_query=image_search_query,
-        wikimedia_query=wikimedia_query,
-        grounded_urls=grounded_urls
-    )
-    if resolved_img:
-        product.image = resolved_img
+    if resolved_image and is_valid_image_url(resolved_image):
+        product.image = resolved_image
+    elif product.image and not is_valid_image_url(product.image):
+        product.image = None
 
     if item_data.get("about"):
         product.description = str(item_data["about"]).strip()
@@ -478,7 +473,7 @@ def save_gemini_product_to_db(
         product.country_of_origin = str(item_data["country_of_origin"]).strip()
 
     if base_price > 0:
-        stores = db.query(Store).all()
+        stores = stores_cache if stores_cache is not None else db.query(Store).all()
         existing_prices = {
             pp.store_id: pp
             for pp in db.query(ProductPrice).filter(ProductPrice.product_id == product.id).all()
@@ -503,10 +498,74 @@ def save_gemini_product_to_db(
     return product
 
 
+def batch_sync_products_live(db: Session, products: List[Product]) -> int:
+    """Syncs up to 10 products in ONE single fast Gemini API call instead of 10 slow loops."""
+    ensure_product_columns(db)
+    if not products:
+        return 0
+
+    req_list = [
+        {"id": p.id, "name": p.name, "brand": p.brand, "unit": p.unit}
+        for p in products
+    ]
+    prompt = (
+        "You are an Indian grocery & retail pricing engine.\n"
+        "For EACH product in this JSON list, provide its ACTUAL current selling prices in India (INR ₹) across Blinkit, Zepto, Swiggy Instamart, BigBasket, JioMart, DMart Ready, Amazon Fresh, and Flipkart Minutes, "
+        "plus accurate packaging details (about, shelf_life, ingredients, storage_instructions, country_of_origin).\n"
+        f"Products: {json.dumps(req_list)}\n\n"
+        "Respond ONLY with valid JSON:\n"
+        "{\n"
+        '  "products": [\n'
+        "    {\n"
+        '      "id": 1,\n'
+        '      "base_price": 28,\n'
+        '      "store_prices": {"blinkit": 28, "zepto": 29, "instamart": 28, "bigbasket": 27, "jiomart": 27, "dmart": 26, "amazon": 28, "flipkart": 28},\n'
+        '      "about": "2-sentence accurate description without repeating the brand name twice.",\n'
+        '      "shelf_life": "Actual shelf life / expiry duration",\n'
+        '      "ingredients": "Actual ingredients or composition",\n'
+        '      "storage_instructions": "Actual storage instructions",\n'
+        '      "country_of_origin": "India"\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    parsed, _, err = call_gemini_json(prompt, use_google_search=False, timeout=16)
+    if err or not parsed or not isinstance(parsed.get("products"), list):
+        return 0
+
+    prod_map = {p.id: p for p in products}
+    stores_cache = db.query(Store).all()
+    updated = 0
+
+    for item in parsed["products"]:
+        pid = item.get("id")
+        target_prod = prod_map.get(pid)
+        if not target_prod or float(item.get("base_price") or 0) <= 0:
+            continue
+
+        item["name"] = target_prod.name
+        item["brand"] = target_prod.brand
+        item["unit"] = target_prod.unit
+        save_gemini_product_to_db(
+            db,
+            item,
+            resolved_image=None,
+            existing_product=target_prod,
+            stores_cache=stores_cache
+        )
+        updated += 1
+
+    return updated
+
+
 def sync_single_product_live(db: Session, product: Product, force: bool = False) -> Product:
     ensure_product_columns(db)
 
-    if product.live_synced and not force and product.description and product.shelf_life and product.image:
+    if product.live_synced and not force and product.description and product.shelf_life:
+        if product.image and not is_valid_image_url(product.image):
+            product.image = None
+            db.commit()
         return product
 
     full_title = format_full_product_title(product.name, product.brand)
@@ -522,8 +581,6 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
         '  "base_price": 28,\n'
         '  "store_prices": {"blinkit": 28, "zepto": 29, "instamart": 28, "bigbasket": 27, "jiomart": 27, "dmart": 26, "amazon": 28, "flipkart": 28},\n'
         '  "is_packaged_food": true,\n'
-        '  "image_search_query": "Amul Taaza Toned Milk 500ml pouch India",\n'
-        '  "wikimedia_query": "Milk",\n'
         '  "about": "Accurate 2-sentence product description.",\n'
         '  "shelf_life": "Accurate shelf life / expiry duration for this specific item",\n'
         '  "ingredients": "Accurate ingredients or material composition",\n'
@@ -532,9 +589,15 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
         "}"
     )
 
-    parsed, grounded_urls, err = call_gemini_json(prompt, use_google_search=True, timeout=16)
+    parsed, grounded_urls, err = call_gemini_json(prompt, use_google_search=True, timeout=14)
     if parsed and float(parsed.get("base_price") or 0) > 0:
-        return save_gemini_product_to_db(db, parsed, grounded_urls=grounded_urls, existing_product=product)
+        img_url = resolve_verified_product_image(
+            product.name,
+            product.brand,
+            is_packaged_food=bool(parsed.get("is_packaged_food", True)),
+            grounded_urls=grounded_urls
+        )
+        return save_gemini_product_to_db(db, parsed, resolved_image=img_url, existing_product=product)
 
     return product
 
@@ -561,8 +624,6 @@ def discover_products_from_google(db: Session, query_text: str) -> List[Product]
         '      "base_price": 58,\n'
         '      "store_prices": {"blinkit": 59, "zepto": 60, "instamart": 59, "bigbasket": 57, "jiomart": 56, "dmart": 55, "amazon": 58, "flipkart": 58},\n'
         '      "is_packaged_food": true,\n'
-        '      "image_search_query": "Fortune Besan 500g pack India",\n'
-        '      "wikimedia_query": "Chickpea flour",\n'
         '      "about": "100% pure chana dal besan ideal for pakoras, kadhi, and sweets.",\n'
         '      "shelf_life": "Best before 6 months from date of manufacture",\n'
         '      "ingredients": "100% Bengal Gram (Chana Dal)",\n'
@@ -573,15 +634,23 @@ def discover_products_from_google(db: Session, query_text: str) -> List[Product]
         "}"
     )
 
-    parsed, grounded_urls, err = call_gemini_json(prompt, use_google_search=True, timeout=18)
+    parsed, grounded_urls, err = call_gemini_json(prompt, use_google_search=True, timeout=15)
     if not parsed or not isinstance(parsed.get("products"), list):
         return []
 
+    valid_items = [it for it in parsed["products"][:3] if float(it.get("base_price") or 0) > 0 and it.get("name")]
+    img_map = resolve_images_in_parallel(valid_items, grounded_urls=grounded_urls)
+    stores_cache = db.query(Store).all()
+
     saved_list = []
-    for item in parsed["products"][:3]:
-        if float(item.get("base_price") or 0) <= 0:
-            continue
-        prod = save_gemini_product_to_db(db, item, grounded_urls=grounded_urls)
+    for item in valid_items:
+        key = str(item["name"]).strip().lower()
+        prod = save_gemini_product_to_db(
+            db,
+            item,
+            resolved_image=img_map.get(key),
+            stores_cache=stores_cache
+        )
         if prod:
             saved_list.append(prod)
 
@@ -594,6 +663,12 @@ def cleanup_junk_products_with_gemini(db: Session) -> dict:
     if not all_prods:
         return {"deleted": [], "remaining": 0}
 
+    # Also clear any remaining invalid/Wikipedia/GIF images immediately
+    for p in all_prods:
+        if p.image and not is_valid_image_url(p.image):
+            p.image = None
+    db.commit()
+
     prod_list = [{"id": p.id, "name": p.name, "brand": p.brand} for p in all_prods]
     prompt = (
         "Inspect this list of product records from an Indian grocery database. "
@@ -603,7 +678,7 @@ def cleanup_junk_products_with_gemini(db: Session) -> dict:
         'Respond ONLY with valid JSON: {"junk_ids": [123, 456]}'
     )
 
-    parsed, _, err = call_gemini_json(prompt, use_google_search=False, timeout=15)
+    parsed, _, err = call_gemini_json(prompt, use_google_search=False, timeout=14)
     deleted_names = []
     if parsed and isinstance(parsed.get("junk_ids"), list):
         junk_set = set(int(x) for x in parsed["junk_ids"] if str(x).isdigit())
@@ -613,7 +688,6 @@ def cleanup_junk_products_with_gemini(db: Session) -> dict:
                 db.query(ProductPrice).filter(ProductPrice.product_id == p.id).delete()
                 db.delete(p)
         db.commit()
-
     return {
         "deleted": deleted_names,
         "remaining": db.query(Product).count(),

@@ -6,6 +6,39 @@ import Navbar from "../components/Navbar";
 import Button from "../components/Button";
 import api from "../services/api";
 
+function getSafeRemoteImage(url) {
+    if (!url || typeof url !== "string" || !url.startsWith("http")) return null;
+    const low = url.toLowerCase();
+    if (
+        low.includes(".gif") ||
+        low.includes("wikipedia.org") ||
+        low.includes("wikimedia.org")
+    ) {
+        return null;
+    }
+    return url;
+}
+
+function makeProductSvg(name, brand) {
+    const safeName = (name || "Product")
+        .slice(0, 20)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const safeBrand = (brand || "SmartCart")
+        .slice(0, 18)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+
+    return (
+        "data:image/svg+xml;utf8," +
+        encodeURIComponent(
+            `<svg xmlns="http://www.w3.org/2000/svg" width="220" height="220"><rect width="220" height="220" rx="16" fill="#EAF3EE"/><text x="50%" y="44%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="14" font-weight="bold" fill="#5F8D7A">${safeBrand}</text><text x="50%" y="58%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="bold" fill="#244234">${safeName}</text></svg>`
+        )
+    );
+}
+
 function ProductDetails() {
     const { id } = useParams();
     const navigate = useNavigate();
@@ -100,10 +133,7 @@ function ProductDetails() {
         return "/store-logos/default.png";
     };
 
-    const initialImage =
-        product.image && product.image.startsWith("http")
-            ? product.image
-            : `/images/${product.name}.jpeg`;
+    const remoteImg = getSafeRemoteImage(product.image);
 
     return (
         <>
@@ -172,18 +202,20 @@ function ProductDetails() {
                             }}
                         >
                             <img
-                                src={initialImage}
+                                key={product.id}
+                                src={`/images/${product.name}.jpeg`}
                                 alt={product.name}
                                 onError={(e) => {
                                     const step = e.currentTarget.dataset.step || "0";
-                                    if (step === "0" && product.image && product.image.startsWith("http")) {
+                                    if (step === "0" && remoteImg) {
                                         e.currentTarget.dataset.step = "1";
-                                        e.currentTarget.src = `/images/${product.name}.jpeg`;
+                                        e.currentTarget.src = remoteImg;
                                     } else {
                                         e.currentTarget.onerror = null;
-                                        e.currentTarget.src = `https://placehold.co/250x250/F3F8F5/355C4A?text=${encodeURIComponent(
-                                            product.name
-                                        )}`;
+                                        e.currentTarget.src = makeProductSvg(
+                                            product.name,
+                                            product.brand
+                                        );
                                     }
                                 }}
                                 style={{

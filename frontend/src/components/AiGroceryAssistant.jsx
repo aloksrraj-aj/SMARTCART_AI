@@ -10,6 +10,39 @@ const QUICK_PROMPTS = [
     "₹500 ke andar breakfast items batao"
 ];
 
+function getSafeRemoteImage(url) {
+    if (!url || typeof url !== "string" || !url.startsWith("http")) return null;
+    const low = url.toLowerCase();
+    if (
+        low.includes(".gif") ||
+        low.includes("wikipedia.org") ||
+        low.includes("wikimedia.org")
+    ) {
+        return null;
+    }
+    return url;
+}
+
+function makeItemSvg(name, brand) {
+    const safeName = (name || "Item")
+        .slice(0, 14)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const safeBrand = (brand || "SmartCart")
+        .slice(0, 12)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+
+    return (
+        "data:image/svg+xml;utf8," +
+        encodeURIComponent(
+            `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" rx="8" fill="#EBF3EF"/><text x="50%" y="42%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="8" font-weight="bold" fill="#5F8D7A">${safeBrand}</text><text x="50%" y="58%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="bold" fill="#244234">${safeName}</text></svg>`
+        )
+    );
+}
+
 function AiGroceryAssistant({ onCatalogUpdated }) {
     const navigate = useNavigate();
 
@@ -286,10 +319,7 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
                                 }}
                             >
                                 {result.items.map((item) => {
-                                    const imgSrc =
-                                        item.image && item.image.startsWith("http")
-                                            ? item.image
-                                            : `/images/${item.name}.jpeg`;
+                                    const remoteImg = getSafeRemoteImage(item.image);
 
                                     return (
                                         <div
@@ -319,15 +349,22 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
                                                     }}
                                                 >
                                                     <img
-                                                        src={imgSrc}
+                                                        key={item.id}
+                                                        src={`/images/${item.name}.jpeg`}
                                                         alt={item.name}
+                                                        loading="lazy"
                                                         onError={(e) => {
-                                                            e.currentTarget.onerror = null;
-                                                            e.currentTarget.src =
-                                                                "data:image/svg+xml;utf8," +
-                                                                encodeURIComponent(
-                                                                    `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" rx="8" fill="#EBF3EF"/><text x="50%" y="52%" dominant-baseline="middle" text-anchor="middle" font-family="Arial" font-size="10" font-weight="bold" fill="#355C4A">${item.name.slice(0, 14)}</text></svg>`
+                                                            const step = e.currentTarget.dataset.step || "0";
+                                                            if (step === "0" && remoteImg) {
+                                                                e.currentTarget.dataset.step = "1";
+                                                                e.currentTarget.src = remoteImg;
+                                                            } else {
+                                                                e.currentTarget.onerror = null;
+                                                                e.currentTarget.src = makeItemSvg(
+                                                                    item.name,
+                                                                    item.brand
                                                                 );
+                                                            }
                                                         }}
                                                         style={{
                                                             width: "76px",
@@ -429,4 +466,5 @@ function AiGroceryAssistant({ onCatalogUpdated }) {
         </div>
     );
 }
+
 export default AiGroceryAssistant;

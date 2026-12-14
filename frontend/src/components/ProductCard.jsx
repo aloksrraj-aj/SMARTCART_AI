@@ -1,10 +1,27 @@
 import Button from "./Button";
 
+function getSafeRemoteImage(url) {
+    if (!url || typeof url !== "string" || !url.startsWith("http")) return null;
+    const low = url.toLowerCase();
+    if (low.includes(".gif") || low.includes("wikipedia.org") || low.includes("wikimedia.org")) {
+        return null;
+    }
+    return url;
+}
+
+function makeProductSvg(name, brand) {
+    const safeName = (name || "Product").slice(0, 18).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const safeBrand = (brand || "SmartCart").slice(0, 16).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return (
+        "data:image/svg+xml;utf8," +
+        encodeURIComponent(
+            `<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140"><rect width="140" height="140" rx="14" fill="#EAF3EE"/><text x="50%" y="44%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="bold" fill="#5F8D7A">${safeBrand}</text><text x="50%" y="60%" dominant-baseline="middle" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="bold" fill="#244234">${safeName}</text></svg>`
+        )
+    );
+}
+
 function ProductCard({ product, onCompare, onAddToCart }) {
-    const firstImg =
-        product.image && product.image.startsWith("http")
-            ? product.image
-            : `/images/${product.name}.jpeg`;
+    const remoteImg = getSafeRemoteImage(product.image);
 
     return (
         <div
@@ -46,18 +63,18 @@ function ProductCard({ product, onCompare, onAddToCart }) {
                     }}
                 >
                     <img
-                        src={firstImg}
+                        key={product.id}
+                        src={`/images/${product.name}.jpeg`}
                         alt={product.name}
+                        loading="lazy"
                         onError={(e) => {
                             const step = e.currentTarget.dataset.step || "0";
-                            if (step === "0" && product.image && product.image.startsWith("http")) {
+                            if (step === "0" && remoteImg) {
                                 e.currentTarget.dataset.step = "1";
-                                e.currentTarget.src = `/images/${product.name}.jpeg`;
+                                e.currentTarget.src = remoteImg;
                             } else {
                                 e.currentTarget.onerror = null;
-                                e.currentTarget.src = `https://placehold.co/160x160/F3F8F5/355C4A?text=${encodeURIComponent(
-                                    product.name
-                                )}`;
+                                e.currentTarget.src = makeProductSvg(product.name, product.brand);
                             }
                         }}
                         style={{
@@ -79,22 +96,11 @@ function ProductCard({ product, onCompare, onAddToCart }) {
                     {product.name}
                 </h3>
 
-                <p
-                    style={{
-                        color: "#777",
-                        margin: "0"
-                    }}
-                >
+                <p style={{ color: "#777", margin: "0" }}>
                     {product.brand}
                 </p>
 
-                <p
-                    style={{
-                        color: "#999",
-                        marginTop: "6px",
-                        fontSize: "14px"
-                    }}
-                >
+                <p style={{ color: "#999", marginTop: "6px", fontSize: "14px" }}>
                     {product.unit}
                 </p>
 
@@ -114,11 +120,7 @@ function ProductCard({ product, onCompare, onAddToCart }) {
                 </div>
             </div>
 
-            <div
-                style={{
-                    marginTop: "18px"
-                }}
-            >
+            <div style={{ marginTop: "18px" }}>
                 <Button
                     fullWidth
                     onClick={(e) => {
@@ -132,5 +134,4 @@ function ProductCard({ product, onCompare, onAddToCart }) {
         </div>
     );
 }
-
 export default ProductCard;
