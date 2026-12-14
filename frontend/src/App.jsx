@@ -10,6 +10,8 @@ import ProtectedRoute from "./components/ProtectedRoute";
 import ChangePassword from "./pages/ChangePassword";
 import Payment from "./pages/Payment";
 import ProductDetails from "./pages/ProductDetails";
+import Orders from "./pages/Orders";
+import FloatingCartBar from "./components/FloatingCartBar";
 
 function App() {
     return (
@@ -38,8 +40,6 @@ function App() {
                     element={<Signup />}
                 />
 
-
-
                 {/* PROTECTED ROUTES */}
 
                 <Route
@@ -47,6 +47,15 @@ function App() {
                     element={
                         <ProtectedRoute>
                             <Profile />
+                        </ProtectedRoute>
+                    }
+                />
+
+                <Route
+                    path="/orders"
+                    element={
+                        <ProtectedRoute>
+                            <Orders />
                         </ProtectedRoute>
                     }
                 />
@@ -88,6 +97,8 @@ function App() {
                 />
 
             </Routes>
+
+            <FloatingCartBar />
         </BrowserRouter>
     );
 }
