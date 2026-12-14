@@ -67,6 +67,7 @@ INDIAN_MARKET_BASELINE = {
     "harpic toilet cleaner": 195.0,
     "lizol floor cleaner": 199.0,
     "vim dishwash liquid": 155.0,
+    "colin glass cleaner": 99.0,
     "dettol antiseptic liquid": 189.0,
     "chicken": 145.0,
     "fresh chicken": 145.0,
@@ -98,16 +99,48 @@ WIKIMEDIA_SEARCH_HINTS = {
     "ginger": "Fresh ginger root",
     "banana": "Bananas fruit",
     "apple": "Red apples fruit",
+    "cleaner": "Household cleaning spray bottle",
+    "detergent": "Laundry detergent powder",
+}
+
+INVALID_PRODUCT_WORDS = {
+    "karne", "banana", "banane", "banani", "banao", "chahiye", "batao",
+    "saman", "items", "safai", "logo", "andar", "khana", "nashta"
 }
 
 
+def is_valid_product_name(name: str) -> bool:
+    """Blocks raw Hindi sentences from ever being saved as fake product names."""
+    if not name or len(name.strip()) < 2 or len(name.strip()) > 75:
+        return False
+    tokens = set(re.findall(r"[a-zA-Z]+", name.lower()))
+    if tokens & INVALID_PRODUCT_WORDS:
+        return False
+    return True
+
+
 def format_full_product_title(name: str, brand: str = "") -> str:
-    """Avoids duplicate brand names like 'Amul Amul Taaza Milk' or 'Fresh Fresh Onion'."""
     n = (name or "").strip()
     b = (brand or "").strip()
     if not b or n.lower().startswith(b.lower()):
         return n
     return f"{b} {n}"
+
+
+def cleanup_invalid_products(db: Session):
+    """Automatically deletes any junk sentence-products (e.g. 'Diwali Safai Karne') from Neon DB."""
+    try:
+        all_prods = db.query(Product).all()
+        deleted = False
+        for p in all_prods:
+            if not is_valid_product_name(p.name):
+                db.query(ProductPrice).filter(ProductPrice.product_id == p.id).delete()
+                db.delete(p)
+                deleted = True
+        if deleted:
+            db.commit()
+    except Exception:
+        db.rollback()
 
 
 def ensure_product_columns(db: Session):
@@ -128,6 +161,7 @@ def ensure_product_columns(db: Session):
         db.commit()
     except Exception:
         db.rollback()
+    cleanup_invalid_products(db)
 
 
 def parse_json_block(raw_text: str) -> Optional[dict]:
@@ -147,13 +181,11 @@ def parse_json_block(raw_text: str) -> Optional[dict]:
 
 
 def is_matching_off_product(expected_name: str, off_product_name: str) -> bool:
-    """Prevents OpenFoodFacts mismatches like returning 'Nandu's Eggs' for 'Chicken'."""
     if not off_product_name:
         return False
     exp_low = expected_name.lower()
     off_low = off_product_name.lower()
 
-    # Block obvious category conflicts
     if "chicken" in exp_low and "egg" in off_low and "chicken" not in off_low:
         return False
     if "onion" in exp_low and "onion" not in off_low:
@@ -169,10 +201,12 @@ def is_matching_off_product(expected_name: str, off_product_name: str) -> bool:
 
 
 def fetch_openfoodfacts_data(name: str, brand: str = "") -> dict:
-    """Fetches verified packaged food photo and ingredients from OpenFoodFacts India."""
-    low = name.lower()
-    # Skip OpenFoodFacts for raw whole produce / raw meat
-    if any(k in low for k in ["onion", "tomato", "potato", "chicken", "mutton", "fish", "ginger", "garlic"]):
+    low = f"{name} {brand}".lower()
+    # Skip OpenFoodFacts for raw whole produce, raw meat, or household cleaners/soaps
+    if any(k in low for k in [
+        "onion", "tomato", "potato", "chicken", "mutton", "fish", "ginger", "garlic",
+        "cleaner", "lizol", "harpic", "detergent", "surf", "ariel", "vim", "colin", "soap", "shampoo"
+    ]):
         return {}
 
     search_term = format_full_product_title(name, brand)
@@ -207,7 +241,6 @@ def fetch_openfoodfacts_data(name: str, brand: str = "") -> dict:
 
 
 def fetch_wikimedia_image(name: str) -> Optional[str]:
-    """Fetches reliable, unblocked real photos from Wikimedia Commons API."""
     low = name.lower()
     search_q = name
     for key, hint in WIKIMEDIA_SEARCH_HINTS.items():
@@ -261,9 +294,27 @@ def fetch_bing_product_image(name: str, brand: str = "", unit: str = "") -> Opti
 
 
 def get_realistic_specs(name: str, brand: str, unit: str, off_data: dict) -> dict:
-    """Returns accurate, category-aware Indian product details (fresh produce, raw meat, dairy, packaged)."""
+    """Returns category-accurate Indian product details (Cleaning, Personal Care, Meat, Produce, Dairy, Packaged)."""
     full_title = format_full_product_title(name, brand)
     low = full_title.lower()
+
+    if any(k in low for k in ["cleaner", "lizol", "harpic", "detergent", "surf", "ariel", "vim", "dishwash", "colin", "phenyl", "antiseptic", "dettol"]):
+        return {
+            "about": f"{full_title} ({unit}) — effective household cleaning & disinfectant solution for spotless home hygiene.",
+            "shelf_life": "Best before 24 months from date of manufacture (printed on bottle/pack)",
+            "ingredients": "Active Surfactants, Disinfectant Agents, Aqua & Fragrance (Refer to pack label)",
+            "storage_instructions": "Keep tightly closed in a cool place away from children and direct sunlight",
+            "country_of_origin": "India",
+        }
+
+    if any(k in low for k in ["soap", "shampoo", "toothpaste", "colgate", "closeup", "dove", "lifebuoy", "lux", "handwash", "facewash"]):
+        return {
+            "about": f"{full_title} ({unit}) — daily personal care & hygiene essential formulated for gentle protection.",
+            "shelf_life": "Best before 24 to 36 months from date of manufacture",
+            "ingredients": "Cleansing Agents, Moisturizers, Aqua & Fragrance (See pack label)",
+            "storage_instructions": "Store in a cool, dry place away from direct heat",
+            "country_of_origin": "India",
+        }
 
     if any(k in low for k in ["chicken", "mutton", "fish", "prawns", "meat"]):
         return {
@@ -379,14 +430,14 @@ def fetch_live_google_product_data(name: str, brand: str = "", unit: str = "") -
         prompt = (
             f"Search Google for the exact Indian retail product: '{full_title} ({unit})'.\n"
             "Find its ACTUAL current selling prices in India (INR ₹) across Blinkit, Zepto, Swiggy Instamart, BigBasket, JioMart, DMart Ready, Amazon Fresh, and Flipkart Minutes, "
-            "AND its actual packaging specifications (About the product, Shelf life / Expiry duration, Ingredients, Storage instructions, Country of origin).\n"
+            "AND its actual packaging specifications (About the product, Shelf life / Expiry duration, Ingredients/Composition, Storage instructions, Country of origin).\n"
             "Respond ONLY with valid JSON:\n"
             "{\n"
             '  "base_price": 28,\n'
             '  "store_prices": {"blinkit": 28, "zepto": 29, "instamart": 28, "bigbasket": 27, "jiomart": 27, "dmart": 26, "amazon": 28, "flipkart": 28},\n'
             '  "about": "2-sentence accurate product description",\n'
             '  "shelf_life": "Actual shelf life / best-before period",\n'
-            '  "ingredients": "Actual ingredients",\n'
+            '  "ingredients": "Actual ingredients or composition",\n'
             '  "storage_instructions": "Actual storage instructions",\n'
             '  "country_of_origin": "India"\n'
             "}"
@@ -470,7 +521,6 @@ def match_store_price(store_name: str, store_prices_map: dict, base_price: float
 def sync_single_product_live(db: Session, product: Product, force: bool = False) -> Product:
     ensure_product_columns(db)
 
-    # Detect if current DB price is still an unrealistic old seed price (e.g. Milk at ₹186 or Rice 5kg at ₹36)
     baseline = get_baseline_price(product.name, product.brand)
     existing_prices = db.query(ProductPrice).filter(ProductPrice.product_id == product.id).all()
     has_unrealistic_price = False
@@ -552,17 +602,84 @@ def get_or_create_category_id(db: Session, category_name: str) -> int:
     return all_cats[0].id
 
 
+def upsert_google_discovered_item(db: Session, item_dict: dict) -> Optional[Product]:
+    c_name = str(item_dict.get("name") or "").strip()
+    if not is_valid_product_name(c_name):
+        return None
+
+    c_brand = str(item_dict.get("brand") or "Fresh").strip()
+    c_unit = str(item_dict.get("unit") or "500 g").strip()
+    c_cat = str(item_dict.get("category") or "Groceries").strip()
+    base_price = float(item_dict.get("base_price") or 0)
+
+    existing = db.query(Product).filter(Product.name.ilike(c_name)).first()
+    if not existing:
+        existing = Product(
+            name=c_name,
+            brand=c_brand,
+            unit=c_unit,
+            category_id=get_or_create_category_id(db, c_cat),
+            live_synced=False
+        )
+        db.add(existing)
+        db.commit()
+        db.refresh(existing)
+
+    # Fetch photo & category-accurate specs
+    off_data = fetch_openfoodfacts_data(existing.name, existing.brand)
+    if not existing.image:
+        existing.image = (
+            off_data.get("image")
+            or fetch_bing_product_image(existing.name, existing.brand, existing.unit)
+            or fetch_wikimedia_image(existing.name)
+        )
+
+    specs = get_realistic_specs(existing.name, existing.brand, existing.unit, off_data)
+    existing.description = specs["about"]
+    existing.shelf_life = specs["shelf_life"]
+    existing.ingredients = specs["ingredients"]
+    existing.storage_instructions = specs["storage_instructions"]
+    existing.country_of_origin = specs["country_of_origin"]
+
+    if base_price > 0:
+        stores = db.query(Store).all()
+        existing_prices = {
+            pp.store_id: pp
+            for pp in db.query(ProductPrice).filter(ProductPrice.product_id == existing.id).all()
+        }
+        for st in stores:
+            real_p = match_store_price(st.name, {}, base_price)
+            if st.id in existing_prices:
+                existing_prices[st.id].price = float(real_p)
+            else:
+                db.add(ProductPrice(
+                    product_id=existing.id,
+                    store_id=st.id,
+                    price=float(real_p),
+                    stock=random.randint(25, 90)
+                ))
+        existing.live_synced = True
+        db.commit()
+        db.refresh(existing)
+        return existing
+
+    return sync_single_product_live(db, existing, force=True)
+
+
 def discover_products_from_google(db: Session, query_text: str) -> List[Product]:
     ensure_product_columns(db)
+    if not is_valid_product_name(query_text):
+        return []
+
     api_key = os.getenv("GEMINI_API_KEY")
     candidates = []
 
     if api_key:
         prompt = (
-            f"Search Google for real Indian grocery/supermarket products matching: '{query_text}'.\n"
-            "Return up to 3 real Indian products with their exact brand, pack unit, and category.\n"
+            f"Search Google for real Indian retail products matching: '{query_text}'.\n"
+            "Return up to 3 real, specific Indian products with their exact brand, pack unit, category, and current INR price.\n"
             "Respond ONLY with valid JSON:\n"
-            '{"products": [{"name": "Fortune Besan", "brand": "Fortune", "unit": "500 g", "category": "Groceries"}]}'
+            '{"products": [{"name": "Fortune Besan", "brand": "Fortune", "unit": "500 g", "category": "Groceries", "base_price": 58}]}'
         )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
         body = {
@@ -593,7 +710,7 @@ def discover_products_from_google(db: Session, query_text: str) -> List[Product]
         words = clean_name.split()
         brand_guess = words[0] if len(words) > 1 else "Fresh"
         candidates = [{
-            "name": clean_name or query_text.title(),
+            "name": clean_name,
             "brand": brand_guess,
             "unit": unit_str,
             "category": "Groceries"
@@ -601,23 +718,8 @@ def discover_products_from_google(db: Session, query_text: str) -> List[Product]
 
     saved_list = []
     for cand in candidates[:3]:
-        c_name = str(cand.get("name") or "").strip()
-        if not c_name:
-            continue
-        existing = db.query(Product).filter(Product.name.ilike(c_name)).first()
-        if not existing:
-            existing = Product(
-                name=c_name,
-                brand=str(cand.get("brand") or "Fresh").strip(),
-                unit=str(cand.get("unit") or "500 g").strip(),
-                category_id=get_or_create_category_id(db, cand.get("category", "Groceries")),
-                live_synced=False
-            )
-            db.add(existing)
-            db.commit()
-            db.refresh(existing)
-
-        synced_prod = sync_single_product_live(db, existing, force=True)
-        saved_list.append(synced_prod)
+        prod = upsert_google_discovered_item(db, cand)
+        if prod:
+            saved_list.append(prod)
 
     return saved_list
