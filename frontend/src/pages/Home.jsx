@@ -5,6 +5,7 @@ import toast from "react-hot-toast";
 import Navbar from "../components/Navbar";
 import ProductCard from "../components/ProductCard";
 import Input from "../components/Input";
+import AiGroceryAssistant from "../components/AiGroceryAssistant";
 import api from "../services/api";
 
 function Home() {
@@ -189,6 +190,7 @@ function Home() {
                         searchProducts(e.target.value)
                     }
                 />
+                <AiGroceryAssistant />
 
                 <div
                     style={{
