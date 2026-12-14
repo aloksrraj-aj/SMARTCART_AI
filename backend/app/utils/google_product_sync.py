@@ -19,7 +19,6 @@ from app.models.store import Store
 
 SSL_CTX = ssl.create_default_context()
 
-# Active Gemini API models (Dec 2026+)
 DEFAULT_GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
@@ -29,6 +28,14 @@ DEFAULT_GEMINI_MODELS = [
 
 _ACTIVE_GEMINI_MODEL: Optional[str] = None
 
+JUNK_PRODUCT_PHRASES = {
+    "puja lena",
+    "diwali safai karne",
+    "pakora banana",
+    "paneer banana",
+    "saman lena",
+}
+
 
 def format_full_product_title(name: str, brand: str = "") -> str:
     n = (name or "").strip()
@@ -36,6 +43,30 @@ def format_full_product_title(name: str, brand: str = "") -> str:
     if not b or b.lower() in {"fresh", "generic", "local"} or n.lower().startswith(b.lower()):
         return n
     return f"{b} {n}"
+
+
+def auto_clean_stale_records(db: Session):
+    """Deletes leftover sentence-products and clears old broken Wikimedia images so real packshots load."""
+    try:
+        all_prods = db.query(Product).all()
+        changed = False
+        for p in all_prods:
+            low_name = (p.name or "").strip().lower()
+            if low_name in JUNK_PRODUCT_PHRASES or low_name.endswith((" lena", " karne", " banana")):
+                db.query(ProductPrice).filter(ProductPrice.product_id == p.id).delete()
+                db.delete(p)
+                changed = True
+                continue
+
+            if p.image and "wikimedia.org" in p.image:
+                p.image = None
+                p.live_synced = False
+                changed = True
+
+        if changed:
+            db.commit()
+    except Exception:
+        db.rollback()
 
 
 def ensure_product_columns(db: Session):
@@ -56,6 +87,7 @@ def ensure_product_columns(db: Session):
         db.commit()
     except Exception:
         db.rollback()
+    auto_clean_stale_records(db)
 
 
 def parse_json_block(raw_text: str) -> Optional[dict]:
@@ -75,7 +107,6 @@ def parse_json_block(raw_text: str) -> Optional[dict]:
 
 
 def _discover_models_for_key(api_key: str) -> List[str]:
-    """Queries Google's /v1beta/models endpoint to auto-discover active generateContent models for this API key."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
     req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
     discovered = []
@@ -95,7 +126,6 @@ def _discover_models_for_key(api_key: str) -> List[str]:
     except Exception as e:
         print("Model list discovery error:", e)
 
-    # Prefer fast general-purpose Flash / Hydrogen models first
     discovered.sort(
         key=lambda name: (
             0 if "flash-lite" in name else
@@ -107,10 +137,6 @@ def _discover_models_for_key(api_key: str) -> List[str]:
 
 
 def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int = 18) -> Tuple[Optional[dict], List[str], Optional[str]]:
-    """
-    Calls active Gemini models (gemini-3.5-flash-lite / gemini-4-hydrogen) with Google Search Grounding
-    and automatic model discovery fallback.
-    """
     global _ACTIVE_GEMINI_MODEL
 
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
@@ -182,13 +208,11 @@ def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int =
                         err_msg = json.loads(err_raw).get("error", {}).get("message", "")
                     except Exception:
                         err_msg = err_raw[:180]
-                    print(f"Gemini HTTP {e.code} on {model_name} (search={with_search}): {err_msg}")
                     last_error = f"HTTP {e.code}: {err_msg}" if err_msg else f"Gemini API HTTP {e.code}"
                     if e.code == 404:
                         saw_404 = True
-                        break  # Try next model immediately
+                        break
                 except Exception as e:
-                    print(f"Gemini error on {model_name} (search={with_search}):", e)
                     last_error = str(e)
         return None
 
@@ -196,7 +220,6 @@ def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int =
     if res:
         return res[0], res[1], None
 
-    # If hardcoded model names returned 404, query /v1beta/models to find available models on this key
     if saw_404:
         discovered = [m for m in _discover_models_for_key(api_key) if m not in candidate_models]
         if discovered:
@@ -207,130 +230,106 @@ def call_gemini_json(prompt: str, use_google_search: bool = True, timeout: int =
     return None, [], last_error
 
 
-def extract_og_image_from_urls(urls: List[str]) -> Optional[str]:
-    """Extracts the real product image directly from grounded e-commerce URLs returned by Google Search."""
-    for target_url in urls[:4]:
+def fetch_strict_openfoodfacts_image(name: str, brand: str = "") -> Optional[str]:
+    """Fetches packaged product photo from OpenFoodFacts India & World."""
+    full_title = format_full_product_title(name, brand)
+    query = urllib.parse.quote_plus(full_title)
+    for host in ("in.openfoodfacts.org", "world.openfoodfacts.org"):
+        url = f"https://{host}/cgi/search.pl?search_terms={query}&search_simple=1&action=process&json=1&page_size=6"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "SmartCartAI/2.1 (Indian Grocery Comparison)"}
+        )
         try:
-            req = urllib.request.Request(
-                target_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
-                }
-            )
-            with urllib.request.urlopen(req, timeout=5, context=SSL_CTX) as resp:
-                ctype = resp.headers.get("Content-Type", "")
-                if "text/html" not in ctype:
-                    continue
-                chunk = resp.read(65000).decode("utf-8", errors="ignore")
-                og_match = re.search(
-                    r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\'](https://[^"\']+)["\']',
-                    chunk,
-                    re.IGNORECASE
-                ) or re.search(
-                    r'<meta[^>]+content=["\'](https://[^"\']+)["\'][^>]+(?:property|name)=["\']og:image["\']',
-                    chunk,
-                    re.IGNORECASE
-                )
-                if og_match:
-                    img_url = html.unescape(og_match.group(1)).strip()
-                    if any(ext in img_url.lower() for ext in [".jpg", ".jpeg", ".png", ".webp", "media", "product", "cdn", "images"]):
-                        return img_url
+            with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                products = data.get("products") or []
+                exp_tokens = [w for w in re.findall(r"[a-zA-Z]+", name.lower()) if len(w) > 2]
+                brand_low = (brand or "").strip().lower()
+
+                for p in products:
+                    off_name = (p.get("product_name_en") or p.get("product_name") or "").lower()
+                    off_brands = (p.get("brands") or "").lower()
+                    img = p.get("image_front_url") or p.get("image_front_small_url") or p.get("image_url") or ""
+                    if not img.startswith("http") or not off_name:
+                        continue
+
+                    if brand_low and brand_low not in {"fresh", "generic", "fresho"}:
+                        if brand_low not in off_brands and brand_low not in off_name:
+                            continue
+
+                    if exp_tokens and all(tok in off_name for tok in exp_tokens):
+                        return img
         except Exception:
             continue
     return None
 
 
-def fetch_strict_openfoodfacts_image(name: str, brand: str = "") -> Optional[str]:
-    """Fetches packaged food photo from OpenFoodFacts ONLY if both brand and product tokens strictly match."""
-    full_title = format_full_product_title(name, brand)
-    query = urllib.parse.quote_plus(full_title)
-    url = f"https://in.openfoodfacts.org/cgi/search.pl?search_terms={query}&search_simple=1&action=process&json=1&page_size=6"
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "SmartCartAI/2.0 (Indian Grocery Comparison)"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            products = data.get("products") or []
-            exp_tokens = [w for w in re.findall(r"[a-zA-Z]+", name.lower()) if len(w) > 2]
-            brand_low = (brand or "").strip().lower()
-
-            for p in products:
-                off_name = (p.get("product_name_en") or p.get("product_name") or "").lower()
-                off_brands = (p.get("brands") or "").lower()
-                img = p.get("image_front_url") or p.get("image_url") or ""
-                if not img.startswith("http") or not off_name:
-                    continue
-
-                if brand_low and brand_low not in {"fresh", "generic"}:
-                    if brand_low not in off_brands and brand_low not in off_name:
-                        continue
-
-                if exp_tokens and all(tok in off_name for tok in exp_tokens):
-                    return img
-    except Exception:
-        pass
-    return None
-
-
-def fetch_duckduckgo_image(search_query: str) -> Optional[str]:
-    """Fetches real product image via DuckDuckGo Image JSON API."""
+def fetch_google_packshot_thumbnail(search_query: str) -> Optional[str]:
+    """Extracts direct encrypted-tbn0 product packshot thumbnails from Google Images basic HTML."""
     if not search_query:
         return None
+    q_enc = urllib.parse.quote_plus(f"{search_query} product pack India")
+    url = f"https://www.google.com/search?q={q_enc}&tbm=isch&gbv=1"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G973F) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
+        }
+    )
     try:
-        q_enc = urllib.parse.quote_plus(search_query)
-        token_req = urllib.request.Request(
-            f"https://duckduckgo.com/?q={q_enc}&iax=images&ia=images",
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0 Safari/537.36"}
-        )
-        with urllib.request.urlopen(token_req, timeout=6, context=SSL_CTX) as resp:
-            html_body = resp.read().decode("utf-8", errors="ignore")
-            vqd_match = re.search(r'vqd=["\']?([0-9-]+)["\']?', html_body)
-            if not vqd_match:
-                return None
-            vqd = vqd_match.group(1)
-
-        api_url = f"https://duckduckgo.com/i.js?l=in-en&o=json&q={q_enc}&vqd={vqd}&f=,,,&p=1"
-        img_req = urllib.request.Request(
-            api_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0 Safari/537.36",
-                "Referer": "https://duckduckgo.com/"
-            }
-        )
-        with urllib.request.urlopen(img_req, timeout=6, context=SSL_CTX) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            for item in (data.get("results") or [])[:5]:
-                thumb = item.get("thumbnail") or item.get("image")
-                if thumb and thumb.startswith("http"):
-                    return thumb
+        with urllib.request.urlopen(req, timeout=7, context=SSL_CTX) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+            thumbs = re.findall(r'https://encrypted-tbn0\.gstatic\.com/images\?q=tbn:[^"\'&\s<>]+', page)
+            if thumbs:
+                return html.unescape(thumbs[0])
     except Exception:
         pass
     return None
 
 
-def fetch_wikimedia_image(wikimedia_query: str) -> Optional[str]:
-    """Fetches clean photo from Wikimedia Commons API using Gemini's English search query."""
-    if not wikimedia_query:
+def fetch_bing_packshot_thumbnail(search_query: str) -> Optional[str]:
+    """Extracts direct Bing CDN product packshot thumbnail (tse1-4.mm.bing.net)."""
+    if not search_query:
         return None
-    encoded = urllib.parse.quote_plus(wikimedia_query)
+    q_enc = urllib.parse.quote_plus(f"{search_query} India buy online")
+    url = f"https://www.bing.com/images/async?q={q_enc}&first=1&count=5&adlt=moderate"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=7, context=SSL_CTX) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+            tse = re.findall(r'https://tse\d+\.mm\.bing\.net/th\?id=OIP\.[^"\'&\s<>]+', page)
+            if tse:
+                return html.unescape(tse[0])
+    except Exception:
+        pass
+    return None
+
+
+def fetch_wikipedia_article_photo(topic_query: str) -> Optional[str]:
+    """Fetches the main Wikipedia article thumbnail (great for fresh produce like Onion, Tomato, Potato)."""
+    if not topic_query:
+        return None
+    q_enc = urllib.parse.quote_plus(topic_query)
     url = (
-        f"https://commons.wikimedia.org/w/api.php?action=query&generator=search"
-        f"&gsrsearch=filetype:bitmap+{encoded}&gsrnamespace=6&gsrlimit=3"
-        f"&prop=imageinfo&iiprop=url&iiurlwidth=400&format=json"
+        f"https://en.wikipedia.org/w/api.php?action=query&generator=search"
+        f"&gsrsearch={q_enc}&gsrlimit=1&prop=pageimages&piprop=thumbnail&pithumbsize=400&format=json"
     )
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "SmartCartAI/2.0 (contact@smartcart.app)"}
+        headers={"User-Agent": "SmartCartAI/2.1 (contact@smartcart.app)"}
     )
     try:
         with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             pages = data.get("query", {}).get("pages", {})
             for page in pages.values():
-                info = (page.get("imageinfo") or [{}])[0]
-                thumb = info.get("thumburl") or info.get("url")
+                thumb = page.get("thumbnail", {}).get("source")
                 if thumb and thumb.startswith("http"):
                     return thumb
     except Exception:
@@ -347,26 +346,28 @@ def resolve_best_product_image(
     wikimedia_query: str = "",
     grounded_urls: Optional[List[str]] = None
 ) -> Optional[str]:
-    """Resolves an accurate, verified product photo from multiple real sources."""
-    if grounded_urls:
-        og_img = extract_og_image_from_urls(grounded_urls)
-        if og_img:
-            return og_img
+    """Resolves clean retail product packshots (never random Commons statues or newspapers)."""
+    full_title = format_full_product_title(name, brand)
+    pack_query = image_search_query.strip() or f"{full_title} {unit}".strip()
 
     if is_packaged_food:
         off_img = fetch_strict_openfoodfacts_image(name, brand)
         if off_img:
             return off_img
 
-    ddg_q = image_search_query.strip() or f"{format_full_product_title(name, brand)} {unit} India product"
-    ddg_img = fetch_duckduckgo_image(ddg_q)
-    if ddg_img:
-        return ddg_img
+    g_thumb = fetch_google_packshot_thumbnail(pack_query)
+    if g_thumb:
+        return g_thumb
 
-    if wikimedia_query:
-        wm_img = fetch_wikimedia_image(wikimedia_query)
-        if wm_img:
-            return wm_img
+    b_thumb = fetch_bing_packshot_thumbnail(pack_query)
+    if b_thumb:
+        return b_thumb
+
+    # Use Wikipedia article main photo ONLY for raw whole produce / fresh ingredients
+    if not is_packaged_food and wikimedia_query:
+        wp_img = fetch_wikipedia_article_photo(wikimedia_query)
+        if wp_img:
+            return wp_img
 
     return None
 
@@ -421,7 +422,6 @@ def save_gemini_product_to_db(
     grounded_urls: Optional[List[str]] = None,
     existing_product: Optional[Product] = None
 ) -> Optional[Product]:
-    """Saves or updates a Gemini-verified product with real prices, real photo, and real specs."""
     ensure_product_columns(db)
     name = str(item_data.get("name") or "").strip()
     if not name:
@@ -504,7 +504,6 @@ def save_gemini_product_to_db(
 
 
 def sync_single_product_live(db: Session, product: Product, force: bool = False) -> Product:
-    """Uses Gemini + Google Search to fetch a product's actual Indian prices, photo, and specs."""
     ensure_product_columns(db)
 
     if product.live_synced and not force and product.description and product.shelf_life and product.image:
@@ -524,7 +523,7 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
         '  "store_prices": {"blinkit": 28, "zepto": 29, "instamart": 28, "bigbasket": 27, "jiomart": 27, "dmart": 26, "amazon": 28, "flipkart": 28},\n'
         '  "is_packaged_food": true,\n'
         '  "image_search_query": "Amul Taaza Toned Milk 500ml pouch India",\n'
-        '  "wikimedia_query": "Milk pouch",\n'
+        '  "wikimedia_query": "Milk",\n'
         '  "about": "Accurate 2-sentence product description.",\n'
         '  "shelf_life": "Accurate shelf life / expiry duration for this specific item",\n'
         '  "ingredients": "Accurate ingredients or material composition",\n'
@@ -541,7 +540,6 @@ def sync_single_product_live(db: Session, product: Product, force: bool = False)
 
 
 def discover_products_from_google(db: Session, query_text: str) -> List[Product]:
-    """Uses Gemini + Google Search to understand a search query and save real Indian retail products."""
     ensure_product_columns(db)
     q = (query_text or "").strip()
     if not q:
@@ -591,7 +589,6 @@ def discover_products_from_google(db: Session, query_text: str) -> List[Product]
 
 
 def cleanup_junk_products_with_gemini(db: Session) -> dict:
-    """Asks Gemini to identify any invalid/junk sentence-products in the DB and deletes them."""
     ensure_product_columns(db)
     all_prods = db.query(Product).all()
     if not all_prods:
